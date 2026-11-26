@@ -384,7 +384,9 @@ impl TextRasterizer for FallbackTextRasterizer {
                 let cell_w_px = (adv * scale).max(1.0);
 
                 let px0 = (cell_x0.floor() as i32).max(0) as u32;
-                let px1 = ((cell_x0 + cell_w_px).ceil() as i32).min(phys_w as i32).max(0) as u32;
+                let px1 = ((cell_x0 + cell_w_px).ceil() as i32)
+                    .min(phys_w as i32)
+                    .max(0) as u32;
                 let py0 = (line_top_px.floor() as i32).max(0) as u32;
                 let py1 = ((line_top_px + glyph_h_px).ceil() as i32)
                     .min(phys_h as i32)
@@ -403,7 +405,8 @@ impl TextRasterizer for FallbackTextRasterizer {
                         }
                         cov *= 0.25;
                         if cov > 0.0 {
-                            let alpha = ((cov * style.color.a as f32).round() as u32).min(255) as u8;
+                            let alpha =
+                                ((cov * style.color.a as f32).round() as u32).min(255) as u8;
                             if alpha > 0 {
                                 let idx = ((py as usize) * (phys_w as usize) + (px as usize)) * 4;
                                 if alpha > buf[idx + 3] {

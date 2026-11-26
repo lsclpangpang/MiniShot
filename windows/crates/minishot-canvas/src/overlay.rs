@@ -219,11 +219,7 @@ pub struct OverlayState {
 }
 
 impl OverlayState {
-    pub fn new(
-        mode: OverlayMode,
-        monitors: Vec<FrozenMonitor>,
-        windows: Vec<WindowRect>,
-    ) -> Self {
+    pub fn new(mode: OverlayMode, monitors: Vec<FrozenMonitor>, windows: Vec<WindowRect>) -> Self {
         let variant = match mode {
             OverlayMode::Normal => ToolbarVariant::Editor { long_capture: true },
             OverlayMode::Scroll => ToolbarVariant::ScrollStart,
@@ -681,7 +677,11 @@ impl OverlayState {
                 }
             }
             OverlayKey::Delete => {
-                if self.canvas.as_mut().is_some_and(CanvasState::delete_selected) {
+                if self
+                    .canvas
+                    .as_mut()
+                    .is_some_and(CanvasState::delete_selected)
+                {
                     OverlayCommand::Redraw
                 } else {
                     OverlayCommand::None

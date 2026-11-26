@@ -49,9 +49,7 @@ pub fn pick_folder(owner: HWND, title: &str, initial_dir: Option<&Path>) -> Opti
         lpszTitle: title_w.as_ptr(),
         ulFlags: BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE,
         lpfn: initial_w.as_ref().map(|_| browse_callback_proc as _),
-        lParam: initial_w
-            .as_ref()
-            .map_or(0, |w| w.as_ptr() as LPARAM),
+        lParam: initial_w.as_ref().map_or(0, |w| w.as_ptr() as LPARAM),
         iImage: 0,
     };
 

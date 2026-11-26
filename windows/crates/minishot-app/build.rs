@@ -15,6 +15,10 @@ fn embed_windows_resources() {
     }
 
     let mut res = winresource::WindowsResource::new();
+    res.set("ProductName", "MiniShot");
+    res.set("FileDescription", "MiniShot");
+    res.set("OriginalFilename", "MiniShot.exe");
+    res.set("InternalName", "MiniShot");
     res.set_manifest_file("app.manifest");
 
     let icon_path = Path::new("../../../Resources/AppIcon.ico");

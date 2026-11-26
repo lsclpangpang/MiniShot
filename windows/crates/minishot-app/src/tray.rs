@@ -96,9 +96,8 @@ impl TrayIcon {
                 return None;
             }
 
-            let capture_label = to_wide_null(&format_tray_capture_label(
-                &settings.capture_hotkey.display,
-            ));
+            let capture_label =
+                to_wide_null(&format_tray_capture_label(&settings.capture_hotkey.display));
             let scroll_label =
                 to_wide_null(&format_tray_scroll_label(&settings.scroll_hotkey.display));
             let settings_label = to_wide_null("设置…");

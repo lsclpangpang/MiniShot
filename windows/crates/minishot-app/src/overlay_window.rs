@@ -1,15 +1,15 @@
 //! Fullscreen borderless topmost per-monitor overlay windows hosting `OverlayState`,
 //! DIB rendering, keyboard/mouse input, and native Win32 multiline `EDIT` box for IME text input.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::mem::size_of;
 use std::ptr;
 use std::rc::Rc;
 use std::sync::Once;
 
 use minishot_canvas::{
-    MonitorInfo, OverlayCommand, OverlayCursor, OverlayKey, OverlayMode, OverlayOutcome,
-    OverlayPhase, OverlayState, Renderer, TextRasterizer, TEXT_SIZES,
+    AnnotationColor, MonitorInfo, OverlayCommand, OverlayCursor, OverlayKey, OverlayMode,
+    OverlayOutcome, OverlayPhase, OverlayState, Renderer, TextRasterizer, TEXT_SIZES,
 };
 use minishot_core::{PointF, RectF};
 use minishot_win_platform::capture::freeze_all_monitors;
@@ -20,9 +20,7 @@ use minishot_win_platform::windows_enum::visible_windows_excluding_self;
 use minishot_win_platform::{to_wide_null, PlatformError};
 use tiny_skia::Pixmap;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
-use windows_sys::Win32::Graphics::Gdi::{
-    BeginPaint, EndPaint, InvalidateRect, HDC, PAINTSTRUCT,
-};
+use windows_sys::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, HDC, PAINTSTRUCT};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_CONTROL, VK_SHIFT,
@@ -46,7 +44,9 @@ extern "system" {
 
 use crate::common::vk_to_overlay_key;
 use crate::dib::DibSurface;
-use crate::inline_edit::{InlineTextEditor, WM_INLINE_EDIT_COMMIT, WM_INLINE_EDIT_REPAINT_BG};
+use crate::inline_edit::{
+    apply_ctlcolor, InlineTextEditor, WM_INLINE_EDIT_COMMIT, WM_INLINE_EDIT_REPAINT_BG,
+};
 
 const OVERLAY_CLASS_NAME: &str = "MiniShotOverlayWindow";
 static REGISTER_OVERLAY_CLASS: Once = Once::new();
@@ -64,6 +64,7 @@ struct OverlaySessionInner {
     text_rasterizer: GdiTextRasterizer,
     windows: Vec<MonitorOverlayWindow>,
     inline_edit: Option<InlineTextEditor>,
+    edit_color: Rc<Cell<Option<AnnotationColor>>>,
     on_finish: Option<Box<dyn FnOnce(OverlayOutcome)>>,
     finished: bool,
     left_down: bool,
@@ -73,6 +74,7 @@ struct OverlaySessionInner {
 struct WindowContext {
     monitor_index: usize,
     session: Rc<RefCell<OverlaySessionInner>>,
+    edit_color: Rc<Cell<Option<AnnotationColor>>>,
 }
 
 pub struct OverlayHost {
@@ -98,12 +100,14 @@ impl OverlayHost {
 
         register_overlay_class()?;
 
+        let edit_color = Rc::new(Cell::new(None));
         let state = OverlayState::new(mode, frozen_monitors, windows_list);
         let session = Rc::new(RefCell::new(OverlaySessionInner {
             state,
             text_rasterizer: GdiTextRasterizer,
             windows: Vec::with_capacity(monitor_infos.len()),
             inline_edit: None,
+            edit_color: Rc::clone(&edit_color),
             on_finish: Some(on_finish),
             finished: false,
             left_down: false,
@@ -119,13 +123,21 @@ impl OverlayHost {
             let w_u32 = u32::try_from(r.width).unwrap_or(0);
             let h_u32 = u32::try_from(r.height).unwrap_or(0);
             let Some(pixmap) = Pixmap::new(w_u32, h_u32) else {
-                destroy_hwnds(created_windows.into_iter().map(|w: MonitorOverlayWindow| w.hwnd));
+                destroy_hwnds(
+                    created_windows
+                        .into_iter()
+                        .map(|w: MonitorOverlayWindow| w.hwnd),
+                );
                 return Err(PlatformError::Capture(
                     "failed to allocate overlay pixmap".to_string(),
                 ));
             };
             let Some(surface) = DibSurface::new(w_u32, h_u32) else {
-                destroy_hwnds(created_windows.into_iter().map(|w: MonitorOverlayWindow| w.hwnd));
+                destroy_hwnds(
+                    created_windows
+                        .into_iter()
+                        .map(|w: MonitorOverlayWindow| w.hwnd),
+                );
                 return Err(PlatformError::Capture(
                     "failed to allocate overlay DIB surface".to_string(),
                 ));
@@ -134,6 +146,7 @@ impl OverlayHost {
             let ctx = Box::new(WindowContext {
                 monitor_index: idx,
                 session: Rc::clone(&session),
+                edit_color: Rc::clone(&edit_color),
             });
             let ctx_ptr = Box::into_raw(ctx);
 
@@ -157,7 +170,11 @@ impl OverlayHost {
                 unsafe {
                     drop(Box::from_raw(ctx_ptr));
                 }
-                destroy_hwnds(created_windows.into_iter().map(|w: MonitorOverlayWindow| w.hwnd));
+                destroy_hwnds(
+                    created_windows
+                        .into_iter()
+                        .map(|w: MonitorOverlayWindow| w.hwnd),
+                );
                 return Err(PlatformError::Capture(
                     "CreateWindowExW failed for overlay window".to_string(),
                 ));
@@ -236,17 +253,19 @@ impl OverlayHost {
     }
 
     pub fn close(&mut self) {
-        let (inline_edit, hwnds) = {
+        let (inline_edit, edit_color, hwnds) = {
             let mut inner = self.session.borrow_mut();
             inner.finished = true;
             inner.on_finish = None;
             let edit = inner.inline_edit.take();
+            let edit_color = Rc::clone(&inner.edit_color);
             let hwnds: Vec<HWND> = inner.windows.drain(..).map(|w| w.hwnd).collect();
-            (edit, hwnds)
+            (edit, edit_color, hwnds)
         };
         if let Some(edit) = inline_edit {
             edit.destroy();
         }
+        edit_color.set(None);
         destroy_hwnds(hwnds.into_iter());
     }
 }
@@ -276,52 +295,77 @@ impl OverlaySessionInner {
             }
         }
     }
+}
 
-    fn sync_inline_editor(&mut self) {
-        let desired = self.state.active_monitor().and_then(|mon_idx| {
-            let sel = self.state.selection()?;
-            let canvas = self.state.canvas()?;
-            let edit = canvas.editing_text()?.clone();
-            let rect_logical = canvas
-                .editing_text_rect(&self.text_rasterizer)
-                .unwrap_or_else(|| {
-                    let lh = self
-                        .text_rasterizer
-                        .default_line_height(TEXT_SIZES[edit.size.index()]);
-                    RectF::new(edit.origin.x, edit.origin.y, 120.0, lh)
-                });
-            let win = self.windows.get(mon_idx)?;
-            let origin_offset_px = PointF::new(sel.x * win.scale, sel.y * win.scale);
-            Some((win.hwnd, win.scale, edit, rect_logical, origin_offset_px))
-        });
+/// Synchronizes the native Win32 inline `EDIT` control strictly OUTSIDE any `RefCell` borrow so
+/// synchronous `WM_CTLCOLOREDIT` / `WM_SETFOCUS` messages never encounter borrow contention.
+fn sync_inline_editor(session: &Rc<RefCell<OverlaySessionInner>>) {
+    let (mut existing, edit_color, desired) = {
+        let mut inner = session.borrow_mut();
+        let existing = inner.inline_edit.take();
+        let edit_color = Rc::clone(&inner.edit_color);
+        if inner.finished {
+            (existing, edit_color, None)
+        } else {
+            let desired = inner.state.active_monitor().and_then(|mon_idx| {
+                let sel = inner.state.selection()?;
+                let canvas = inner.state.canvas()?;
+                let edit = canvas.editing_text()?.clone();
+                let rect_logical = canvas
+                    .editing_text_rect(&inner.text_rasterizer)
+                    .unwrap_or_else(|| {
+                        let lh = inner
+                            .text_rasterizer
+                            .default_line_height(TEXT_SIZES[edit.size.index()]);
+                        RectF::new(edit.origin.x, edit.origin.y, 120.0, lh)
+                    });
+                let win = inner.windows.get(mon_idx)?;
+                let origin_offset_px = PointF::new(sel.x * win.scale, sel.y * win.scale);
+                Some((win.hwnd, win.scale, edit, rect_logical, origin_offset_px))
+            });
+            (existing, edit_color, desired)
+        }
+    };
 
-        match desired {
-            Some((parent_hwnd, scale, edit, rect_logical, origin_offset_px)) => {
-                let needs_recreate = self
-                    .inline_edit
-                    .as_ref()
-                    .is_none_or(|e| e.parent_hwnd() != parent_hwnd);
-                if needs_recreate {
-                    if let Some(old) = self.inline_edit.take() {
-                        old.destroy();
-                    }
-                    self.inline_edit = InlineTextEditor::create(
-                        parent_hwnd,
-                        &edit,
-                        rect_logical,
-                        origin_offset_px,
-                        scale,
-                    );
-                } else if let Some(editor) = &mut self.inline_edit {
-                    editor.sync(&edit, rect_logical, origin_offset_px, scale, false);
-                }
-            }
-            None => {
-                if let Some(old) = self.inline_edit.take() {
+    let updated = match desired {
+        Some((parent_hwnd, scale, edit, rect_logical, origin_offset_px)) => {
+            edit_color.set(Some(edit.color));
+            let needs_recreate = existing
+                .as_ref()
+                .is_none_or(|e| e.parent_hwnd() != parent_hwnd);
+            if needs_recreate {
+                if let Some(old) = existing.take() {
                     old.destroy();
                 }
+                InlineTextEditor::create(parent_hwnd, &edit, rect_logical, origin_offset_px, scale)
+            } else if let Some(mut editor) = existing.take() {
+                editor.sync(&edit, rect_logical, origin_offset_px, scale, false);
+                Some(editor)
+            } else {
+                None
             }
         }
+        None => {
+            if let Some(old) = existing.take() {
+                old.destroy();
+            }
+            edit_color.set(None);
+            None
+        }
+    };
+
+    let discard = {
+        let mut inner = session.borrow_mut();
+        if inner.finished {
+            updated
+        } else {
+            inner.inline_edit = updated;
+            None
+        }
+    };
+    if let Some(old) = discard {
+        old.destroy();
+        edit_color.set(None);
     }
 }
 
@@ -400,12 +444,12 @@ fn execute_command(session: &Rc<RefCell<OverlaySessionInner>>, cmd: OverlayComma
     match cmd {
         OverlayCommand::None => {}
         OverlayCommand::Redraw => {
+            sync_inline_editor(session);
             let hwnds = {
                 let mut inner = session.borrow_mut();
                 if inner.finished {
                     return;
                 }
-                inner.sync_inline_editor();
                 inner.mark_all_dirty();
                 inner.all_hwnds()
             };
@@ -419,7 +463,7 @@ fn execute_command(session: &Rc<RefCell<OverlaySessionInner>>, cmd: OverlayComma
         },
         OverlayCommand::Finished(outcome) => {
             // Release the RefCell borrow completely BEFORE destroying windows or invoking callbacks.
-            let (inline_edit, hwnds, on_finish) = {
+            let (inline_edit, edit_color, hwnds, on_finish) = {
                 let mut inner = session.borrow_mut();
                 if inner.finished {
                     return;
@@ -432,13 +476,15 @@ fn execute_command(session: &Rc<RefCell<OverlaySessionInner>>, cmd: OverlayComma
                     }
                 }
                 let edit = inner.inline_edit.take();
+                let edit_color = Rc::clone(&inner.edit_color);
                 let hwnds: Vec<HWND> = inner.windows.drain(..).map(|w| w.hwnd).collect();
                 let cb = inner.on_finish.take();
-                (edit, hwnds, cb)
+                (edit, edit_color, hwnds, cb)
             };
             if let Some(edit) = inline_edit {
                 edit.destroy();
             }
+            edit_color.set(None);
             destroy_hwnds(hwnds.into_iter());
             if let Some(cb) = on_finish {
                 cb(outcome);
@@ -466,6 +512,7 @@ unsafe extern "system" fn overlay_wnd_proc(
 
     let monitor_index = (*ctx_ptr).monitor_index;
     let session = Rc::clone(&(*ctx_ptr).session);
+    let edit_color = Rc::clone(&(*ctx_ptr).edit_color);
 
     match msg {
         WM_ERASEBKGND => 1,
@@ -569,13 +616,8 @@ unsafe extern "system" fn overlay_wnd_proc(
             };
             SetCursor(cursor_handle(cursor));
             execute_command(&session, cmd);
-            // Always synchronize inline text editor after click (e.g. entering/leaving text mode).
-            {
-                let mut inner = session.borrow_mut();
-                if !inner.finished {
-                    inner.sync_inline_editor();
-                }
-            }
+            // Always synchronize inline text editor after click (strictly outside RefCell borrow).
+            sync_inline_editor(&session);
             0
         }
         WM_LBUTTONUP => {
@@ -659,55 +701,71 @@ unsafe extern "system" fn overlay_wnd_proc(
             let code = ((wparam >> 16) & 0xFFFF) as u32;
             let ctrl_hwnd = lparam as HWND;
             if code == EN_CHANGE {
-                let hwnds = {
+                let matched = {
                     let mut inner = session.borrow_mut();
                     if inner.finished {
-                        return 0;
-                    }
-                    let matches_edit = inner
-                        .inline_edit
-                        .as_ref()
-                        .is_some_and(|e| e.hwnd() == ctrl_hwnd && !e.is_suppressing_change());
-                    if matches_edit {
-                        inner.sync_edit_text_to_canvas();
-                        inner.sync_inline_editor();
-                        inner.mark_all_dirty();
-                        Some(inner.all_hwnds())
+                        false
                     } else {
-                        None
+                        let matches_edit = inner
+                            .inline_edit
+                            .as_ref()
+                            .is_some_and(|e| e.hwnd() == ctrl_hwnd && !e.is_suppressing_change());
+                        if matches_edit {
+                            inner.sync_edit_text_to_canvas();
+                        }
+                        matches_edit
                     }
                 };
-                if let Some(hwnds) = hwnds {
+                if matched {
+                    sync_inline_editor(&session);
+                    let hwnds = {
+                        let mut inner = session.borrow_mut();
+                        if inner.finished {
+                            Vec::new()
+                        } else {
+                            inner.mark_all_dirty();
+                            inner.all_hwnds()
+                        }
+                    };
                     invalidate_all(&hwnds);
                 }
             }
             0
         }
         WM_CTLCOLOREDIT => {
-            if let Ok(inner) = session.try_borrow() {
-                if let Some(edit) = &inner.inline_edit {
-                    if edit.hwnd() == lparam as HWND {
-                        return edit.handle_ctlcolor(wparam as HDC);
-                    }
-                }
+            // Read active color from lock-free/borrow-free Cell so synchronous WM_CTLCOLOREDIT
+            // during CreateWindowExW / MoveWindow / WM_SETFONT never paints an opaque white box.
+            if let Some(color) = edit_color.get() {
+                return apply_ctlcolor(wparam as HDC, color);
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_INLINE_EDIT_COMMIT => {
-            let hwnds = {
+            let should_sync = {
                 let mut inner = session.borrow_mut();
                 if inner.finished {
-                    return 0;
+                    false
+                } else {
+                    inner.sync_edit_text_to_canvas();
+                    if let Some(canvas) = inner.state.canvas_mut() {
+                        let _ = canvas.commit_text();
+                    }
+                    true
                 }
-                inner.sync_edit_text_to_canvas();
-                if let Some(canvas) = inner.state.canvas_mut() {
-                    let _ = canvas.commit_text();
-                }
-                inner.sync_inline_editor();
-                inner.mark_all_dirty();
-                inner.all_hwnds()
             };
-            invalidate_all(&hwnds);
+            if should_sync {
+                sync_inline_editor(&session);
+                let hwnds = {
+                    let mut inner = session.borrow_mut();
+                    if inner.finished {
+                        Vec::new()
+                    } else {
+                        inner.mark_all_dirty();
+                        inner.all_hwnds()
+                    }
+                };
+                invalidate_all(&hwnds);
+            }
             0
         }
         WM_INLINE_EDIT_REPAINT_BG => {

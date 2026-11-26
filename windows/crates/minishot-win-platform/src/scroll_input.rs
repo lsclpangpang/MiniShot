@@ -1,14 +1,14 @@
 //! Synthetic mouse positioning and vertical wheel events for auto-scrolling capture.
 
 use std::mem::size_of;
-use std::time::Duration;
+use std::sync::atomic::AtomicBool;
 
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_WHEEL, MOUSEINPUT,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::SetCursorPos;
 
-use crate::util::split_scroll_deltas;
+use crate::util::{run_chunked_scroll_with, sleep_cancellable};
 
 /// Moves the system cursor to virtual-desktop physical pixel `(x, y)`.
 pub fn move_cursor_px(x: i32, y: i32) {
@@ -43,7 +43,9 @@ pub fn send_vertical_wheel(delta: i32) {
     }
 }
 
-/// Sends a chunked vertical wheel scroll (matching macOS `ScrollSession.scroll(by:at:)`).
+/// Sends a chunked vertical wheel scroll (matching macOS `ScrollSession.scroll(by:at:)`),
+/// aborting immediately if `stop_flag` is set before or between chunks.
+/// Returns `true` if completed, or `false` if cancelled via `stop_flag`.
 pub fn send_chunked_scroll(
     cursor_x: i32,
     cursor_y: i32,
@@ -51,18 +53,18 @@ pub fn send_chunked_scroll(
     chunks: u32,
     chunk_delay_ms: u64,
     post_delay_ms: u64,
-) {
-    move_cursor_px(cursor_x, cursor_y);
-
-    let deltas = split_scroll_deltas(total_delta, chunks);
-    for delta in deltas {
-        send_vertical_wheel(delta);
-        if chunk_delay_ms > 0 {
-            std::thread::sleep(Duration::from_millis(chunk_delay_ms));
-        }
-    }
-
-    if post_delay_ms > 0 {
-        std::thread::sleep(Duration::from_millis(post_delay_ms));
-    }
+    stop_flag: &AtomicBool,
+) -> bool {
+    run_chunked_scroll_with(
+        cursor_x,
+        cursor_y,
+        total_delta,
+        chunks,
+        chunk_delay_ms,
+        post_delay_ms,
+        stop_flag,
+        move_cursor_px,
+        send_vertical_wheel,
+        sleep_cancellable,
+    )
 }

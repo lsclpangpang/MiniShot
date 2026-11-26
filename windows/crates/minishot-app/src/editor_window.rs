@@ -2,15 +2,15 @@
 //! `ToolbarModel`, `Renderer`, `DibSurface`, and native Win32 multiline `EDIT` IME text input
 //! with the fullscreen overlay.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::mem::size_of;
 use std::ptr;
 use std::rc::Rc;
 use std::sync::Once;
 
 use minishot_canvas::{
-    CanvasContent, CanvasState, Renderer, TextRasterizer, Tool, ToolbarAction, ToolbarEvent,
-    ToolbarLayout, ToolbarModel, ToolbarVariant, TEXT_SIZES,
+    AnnotationColor, CanvasContent, CanvasState, Renderer, TextRasterizer, Tool, ToolbarAction,
+    ToolbarEvent, ToolbarLayout, ToolbarModel, ToolbarVariant, TEXT_SIZES,
 };
 use minishot_core::{ExportAction, PointF, RectF, RgbaImage, SizeF};
 use minishot_win_platform::dpi::{cursor_position_px, enumerate_monitors, monitor_scale_for_hwnd};
@@ -18,9 +18,7 @@ use minishot_win_platform::text_gdi::GdiTextRasterizer;
 use minishot_win_platform::to_wide_null;
 use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, Rect, Transform};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows_sys::Win32::Graphics::Gdi::{
-    BeginPaint, EndPaint, InvalidateRect, HDC, PAINTSTRUCT,
-};
+use windows_sys::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, HDC, PAINTSTRUCT};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::SetScrollInfo;
 use windows_sys::Win32::UI::HiDpi::AdjustWindowRectExForDpi;
@@ -44,9 +42,14 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 const MK_SHIFT_FLAG: usize = 0x0004;
 
-use crate::common::{clamp_scroll_offset, compute_editor_initial_client_dip, dip_to_px};
+use crate::common::{
+    clamp_scroll_offset, compute_editor_initial_client_dip, compute_editor_viewport_and_scroll,
+    dip_to_px,
+};
 use crate::dib::DibSurface;
-use crate::inline_edit::{InlineTextEditor, WM_INLINE_EDIT_COMMIT, WM_INLINE_EDIT_REPAINT_BG};
+use crate::inline_edit::{
+    apply_ctlcolor, InlineTextEditor, WM_INLINE_EDIT_COMMIT, WM_INLINE_EDIT_REPAINT_BG,
+};
 use crate::tray::load_window_icon;
 
 const EDITOR_CLASS_NAME: &str = "MiniShotEditorWindow";
@@ -67,13 +70,20 @@ struct EditorInner {
     client_h_px: i32,
     scroll_x_px: i32,
     scroll_y_px: i32,
+    updating_scrollbars: bool,
     pixmap: Option<Pixmap>,
     surface: Option<DibSurface>,
     dirty: bool,
     dragging_canvas: bool,
     inline_edit: Option<InlineTextEditor>,
+    edit_color: Rc<Cell<Option<AnnotationColor>>>,
     on_export: Box<dyn Fn(RgbaImage, f32, ExportAction)>,
     on_close: Option<Box<dyn FnOnce(HWND)>>,
+}
+
+struct EditorContext {
+    inner: Rc<RefCell<EditorInner>>,
+    edit_color: Rc<Cell<Option<AnnotationColor>>>,
 }
 
 pub struct EditorWindowHost {
@@ -167,6 +177,7 @@ impl EditorWindowHost {
         let cw = (cr.right - cr.left).max(1);
         let ch = (cr.bottom - cr.top).max(1);
 
+        let edit_color = Rc::new(Cell::new(None));
         let inner = Rc::new(RefCell::new(EditorInner {
             hwnd,
             canvas,
@@ -178,11 +189,13 @@ impl EditorWindowHost {
             client_h_px: ch,
             scroll_x_px: 0,
             scroll_y_px: 0,
+            updating_scrollbars: false,
             pixmap: None,
             surface: None,
             dirty: true,
             dragging_canvas: false,
             inline_edit: None,
+            edit_color: Rc::clone(&edit_color),
             on_export,
             on_close: Some(on_close),
         }));
@@ -190,12 +203,18 @@ impl EditorWindowHost {
         {
             let mut st = inner.borrow_mut();
             st.recompute_toolbar_layout();
-            st.update_scrollbars();
         }
 
-        let ctx_ptr = Box::into_raw(Box::new(inner));
+        let ctx_ptr = Box::into_raw(Box::new(EditorContext {
+            inner: Rc::clone(&inner),
+            edit_color,
+        }));
         unsafe {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, ctx_ptr as isize);
+        }
+        // Apply scrollbars strictly outside any RefCell borrow so synchronous WM_SIZE is safe.
+        apply_scrollbars(&inner);
+        unsafe {
             ShowWindow(hwnd, SW_SHOW);
             SetForegroundWindow(hwnd);
             SetFocus(hwnd);
@@ -278,10 +297,16 @@ impl EditorInner {
     fn clamp_scroll(&mut self) {
         let (img_w, img_h) = self.content_size_px();
         self.scroll_x_px = clamp_scroll_offset(self.scroll_x_px, img_w, self.client_w_px);
-        self.scroll_y_px = clamp_scroll_offset(self.scroll_y_px, img_h, self.viewport_height_px());
+        let (_, clamped_y) = compute_editor_viewport_and_scroll(
+            self.client_h_px,
+            self.toolbar_bar_height_px(),
+            img_h,
+            self.scroll_y_px,
+        );
+        self.scroll_y_px = clamped_y;
     }
 
-    fn update_scrollbars(&mut self) {
+    fn compute_scroll_infos(&mut self) -> (HWND, SCROLLINFO, SCROLLINFO) {
         self.clamp_scroll();
         let (img_w, img_h) = self.content_size_px();
         let vh = self.viewport_height_px();
@@ -305,10 +330,7 @@ impl EditorInner {
             nPos: self.scroll_x_px,
             nTrackPos: 0,
         };
-        unsafe {
-            SetScrollInfo(self.hwnd, SB_VERT, &v_info, 1);
-            SetScrollInfo(self.hwnd, SB_HORZ, &h_info, 1);
-        }
+        (self.hwnd, v_info, h_info)
     }
 
     fn client_px_to_canvas_dip(&self, x_px: i32, y_px: i32) -> PointF {
@@ -321,48 +343,6 @@ impl EditorInner {
         if let Some(edit) = &self.inline_edit {
             let text = edit.read_text();
             self.canvas.update_editing_text(text);
-        }
-    }
-
-    fn sync_inline_editor(&mut self) {
-        let desired = self.canvas.editing_text().cloned().map(|edit| {
-            let rect_logical = self
-                .canvas
-                .editing_text_rect(&self.text_rasterizer)
-                .unwrap_or_else(|| {
-                    let lh = self
-                        .text_rasterizer
-                        .default_line_height(TEXT_SIZES[edit.size.index()]);
-                    RectF::new(edit.origin.x, edit.origin.y, 120.0, lh)
-                });
-            let (ox, oy) = self.content_origin_px();
-            (
-                edit,
-                rect_logical,
-                PointF::new(ox as f32, oy as f32),
-                self.canvas.content().scale(),
-            )
-        });
-
-        match desired {
-            Some((edit, rect_logical, origin_offset_px, scale)) => {
-                if let Some(editor) = &mut self.inline_edit {
-                    editor.sync(&edit, rect_logical, origin_offset_px, scale, false);
-                } else {
-                    self.inline_edit = InlineTextEditor::create(
-                        self.hwnd,
-                        &edit,
-                        rect_logical,
-                        origin_offset_px,
-                        scale,
-                    );
-                }
-            }
-            None => {
-                if let Some(old) = self.inline_edit.take() {
-                    old.destroy();
-                }
-            }
         }
     }
 
@@ -413,7 +393,8 @@ impl EditorInner {
                     );
                 }
             }
-            if let Some(divider_rect) = Rect::from_xywh(0.0, (bar_h - 1).max(0) as f32, w as f32, 1.0)
+            if let Some(divider_rect) =
+                Rect::from_xywh(0.0, (bar_h - 1).max(0) as f32, w as f32, 1.0)
             {
                 let mut pb = PathBuilder::new();
                 pb.push_rect(divider_rect);
@@ -430,12 +411,14 @@ impl EditorInner {
                 }
             }
 
-            Renderer::render_toolbar_onto(
+            Renderer::render_toolbar_with_history(
                 pixmap,
                 &self.toolbar_layout,
                 &self.toolbar_model,
                 self.window_scale,
                 &self.text_rasterizer,
+                self.canvas.can_undo(),
+                self.canvas.can_redo(),
             );
 
             surface.copy_from_pixmap(pixmap);
@@ -444,21 +427,147 @@ impl EditorInner {
         self.dirty = false;
     }
 
-    fn invalidate(&mut self) {
+    fn mark_dirty(&mut self) -> HWND {
         self.dirty = true;
+        self.hwnd
+    }
+}
+
+fn invalidate_hwnd(hwnd: HWND) {
+    if !hwnd.is_null() {
         unsafe {
-            InvalidateRect(self.hwnd, ptr::null(), 0);
+            InvalidateRect(hwnd, ptr::null(), 0);
         }
     }
 }
 
+/// Applies Win32 scrollbar ranges/pages/positions strictly OUTSIDE any `RefCell` borrow so
+/// synchronous nested `WM_SIZE` dispatches (when a scrollbar appears or hides) never panic.
+fn apply_scrollbars(inner_rc: &Rc<RefCell<EditorInner>>) {
+    for pass in 0..2 {
+        let info = {
+            let mut st = inner_rc.borrow_mut();
+            if st.updating_scrollbars {
+                return;
+            }
+            st.updating_scrollbars = true;
+            st.compute_scroll_infos()
+        };
+
+        let (hwnd, v_info, h_info) = info;
+        let mut cr: RECT = unsafe { std::mem::zeroed() };
+        unsafe {
+            SetScrollInfo(hwnd, SB_VERT, &v_info, 1);
+            SetScrollInfo(hwnd, SB_HORZ, &h_info, 1);
+            GetClientRect(hwnd, &mut cr);
+        }
+
+        let new_w = (cr.right - cr.left).max(1);
+        let new_h = (cr.bottom - cr.top).max(1);
+        let size_changed = {
+            let mut st = inner_rc.borrow_mut();
+            st.updating_scrollbars = false;
+            if new_w != st.client_w_px || new_h != st.client_h_px {
+                st.client_w_px = new_w;
+                st.client_h_px = new_h;
+                st.recompute_toolbar_layout();
+                st.clamp_scroll();
+                st.dirty = true;
+                true
+            } else {
+                false
+            }
+        };
+
+        if !size_changed || pass == 1 {
+            break;
+        }
+    }
+}
+
+/// Synchronizes the native Win32 inline `EDIT` control strictly OUTSIDE any `RefCell` borrow so
+/// synchronous `WM_CTLCOLOREDIT` / `WM_SETFOCUS` never contend on `inner_rc`.
+fn sync_inline_editor(inner_rc: &Rc<RefCell<EditorInner>>) {
+    let (hwnd, mut existing, edit_color, desired) = {
+        let mut st = inner_rc.borrow_mut();
+        let existing = st.inline_edit.take();
+        let edit_color = Rc::clone(&st.edit_color);
+        let desired = st.canvas.editing_text().cloned().map(|edit| {
+            let rect_logical = st
+                .canvas
+                .editing_text_rect(&st.text_rasterizer)
+                .unwrap_or_else(|| {
+                    let lh = st
+                        .text_rasterizer
+                        .default_line_height(TEXT_SIZES[edit.size.index()]);
+                    RectF::new(edit.origin.x, edit.origin.y, 120.0, lh)
+                });
+            let (ox, oy) = st.content_origin_px();
+            (
+                edit,
+                rect_logical,
+                PointF::new(ox as f32, oy as f32),
+                st.canvas.content().scale(),
+            )
+        });
+        (st.hwnd, existing, edit_color, desired)
+    };
+
+    let updated = match desired {
+        Some((edit, rect_logical, origin_offset_px, scale)) => {
+            edit_color.set(Some(edit.color));
+            if let Some(mut editor) = existing.take() {
+                editor.sync(&edit, rect_logical, origin_offset_px, scale, false);
+                Some(editor)
+            } else {
+                InlineTextEditor::create(hwnd, &edit, rect_logical, origin_offset_px, scale)
+            }
+        }
+        None => {
+            if let Some(old) = existing.take() {
+                old.destroy();
+            }
+            edit_color.set(None);
+            None
+        }
+    };
+
+    inner_rc.borrow_mut().inline_edit = updated;
+}
+
+/// Commits any active inline text edit before scrolling so the child `EDIT` HWND can never
+/// scroll on top of the pinned top toolbar.
+fn commit_inline_text_if_active(inner_rc: &Rc<RefCell<EditorInner>>) -> bool {
+    let was_editing = {
+        let mut st = inner_rc.borrow_mut();
+        if st.canvas.is_editing_text() {
+            st.sync_edit_text_to_canvas();
+            let _ = st.canvas.commit_text();
+            st.dirty = true;
+            true
+        } else {
+            false
+        }
+    };
+    if was_editing {
+        sync_inline_editor(inner_rc);
+    }
+    was_editing
+}
+
 fn export_and_close(inner_rc: &Rc<RefCell<EditorInner>>, action: ExportAction) {
-    let payload = {
+    let (edit_to_destroy, edit_color) = {
         let mut st = inner_rc.borrow_mut();
         st.sync_edit_text_to_canvas();
-        if let Some(edit) = st.inline_edit.take() {
-            edit.destroy();
-        }
+        (st.inline_edit.take(), Rc::clone(&st.edit_color))
+    };
+    if let Some(edit) = edit_to_destroy {
+        edit.destroy();
+    }
+    edit_color.set(None);
+
+    let payload = {
+        let mut st = inner_rc.borrow_mut();
         let scale = st.canvas.content().scale();
         let hwnd = st.hwnd;
         let EditorInner {
@@ -520,22 +629,23 @@ unsafe extern "system" fn editor_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    let ctx_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Rc<RefCell<EditorInner>>;
+    let ctx_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut EditorContext;
     if ctx_ptr.is_null() {
         return DefWindowProcW(hwnd, msg, wparam, lparam);
     }
 
     if msg == WM_NCDESTROY {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-        let inner = Box::from_raw(ctx_ptr);
-        let on_close = inner.borrow_mut().on_close.take();
+        let ctx = Box::from_raw(ctx_ptr);
+        let on_close = ctx.inner.borrow_mut().on_close.take();
         if let Some(cb) = on_close {
             cb(hwnd);
         }
         return DefWindowProcW(hwnd, msg, wparam, lparam);
     }
 
-    let inner_rc = Rc::clone(&*ctx_ptr);
+    let inner_rc = Rc::clone(&(*ctx_ptr).inner);
+    let edit_color = Rc::clone(&(*ctx_ptr).edit_color);
 
     match msg {
         WM_ERASEBKGND => 1,
@@ -566,120 +676,174 @@ unsafe extern "system" fn editor_wnd_proc(
                 suggested.bottom - suggested.top,
                 SWP_NOZORDER | SWP_NOACTIVATE,
             );
+            apply_scrollbars(&inner_rc);
+            sync_inline_editor(&inner_rc);
+            invalidate_hwnd(hwnd);
             0
         }
         WM_SIZE => {
             let w = (lparam & 0xFFFF) as i32;
             let h = ((lparam >> 16) & 0xFFFF) as i32;
             if w > 0 && h > 0 {
-                let mut st = inner_rc.borrow_mut();
-                st.client_w_px = w;
-                st.client_h_px = h;
-                st.recompute_toolbar_layout();
-                st.update_scrollbars();
-                st.sync_inline_editor();
-                st.invalidate();
+                let nested = {
+                    let mut st = inner_rc.borrow_mut();
+                    st.client_w_px = w;
+                    st.client_h_px = h;
+                    st.recompute_toolbar_layout();
+                    st.clamp_scroll();
+                    st.dirty = true;
+                    st.updating_scrollbars
+                };
+                if !nested {
+                    apply_scrollbars(&inner_rc);
+                    sync_inline_editor(&inner_rc);
+                    invalidate_hwnd(hwnd);
+                }
             }
             0
         }
         WM_VSCROLL => {
-            let mut st = inner_rc.borrow_mut();
+            let committed = commit_inline_text_if_active(&inner_rc);
             let code = (wparam & 0xFFFF) as i32;
-            let line = dip_to_px(40.0, st.window_scale, 32);
-            let page = st.viewport_height_px();
-            let (_, img_h) = st.content_size_px();
             let mut si: SCROLLINFO = std::mem::zeroed();
             si.cbSize = size_of::<SCROLLINFO>() as u32;
             si.fMask = SIF_TRACKPOS;
             GetScrollInfo(hwnd, SB_VERT, &mut si);
 
-            let next = match code {
-                SB_LINEUP => st.scroll_y_px - line,
-                SB_LINEDOWN => st.scroll_y_px + line,
-                SB_PAGEUP => st.scroll_y_px - page,
-                SB_PAGEDOWN => st.scroll_y_px + page,
-                SB_TOP => 0,
-                SB_BOTTOM => img_h,
-                SB_THUMBTRACK | SB_THUMBPOSITION => si.nTrackPos,
-                _ => st.scroll_y_px,
+            let scrolled = {
+                let mut st = inner_rc.borrow_mut();
+                let line = dip_to_px(40.0, st.window_scale, 32);
+                let page = st.viewport_height_px();
+                let (_, img_h) = st.content_size_px();
+                let next = match code {
+                    SB_LINEUP => st.scroll_y_px - line,
+                    SB_LINEDOWN => st.scroll_y_px + line,
+                    SB_PAGEUP => st.scroll_y_px - page,
+                    SB_PAGEDOWN => st.scroll_y_px + page,
+                    SB_TOP => 0,
+                    SB_BOTTOM => img_h,
+                    SB_THUMBTRACK | SB_THUMBPOSITION => si.nTrackPos,
+                    _ => st.scroll_y_px,
+                };
+                let clamped = clamp_scroll_offset(next, img_h, page);
+                if clamped != st.scroll_y_px {
+                    st.scroll_y_px = clamped;
+                    st.dirty = true;
+                    true
+                } else {
+                    false
+                }
             };
-            let clamped = clamp_scroll_offset(next, img_h, page);
-            if clamped != st.scroll_y_px {
-                st.scroll_y_px = clamped;
-                st.update_scrollbars();
-                st.sync_inline_editor();
-                st.invalidate();
+            if scrolled {
+                apply_scrollbars(&inner_rc);
+            }
+            if scrolled || committed {
+                invalidate_hwnd(hwnd);
             }
             0
         }
         WM_HSCROLL => {
-            let mut st = inner_rc.borrow_mut();
+            let committed = commit_inline_text_if_active(&inner_rc);
             let code = (wparam & 0xFFFF) as i32;
-            let line = dip_to_px(40.0, st.window_scale, 32);
-            let page = st.client_w_px;
-            let (img_w, _) = st.content_size_px();
             let mut si: SCROLLINFO = std::mem::zeroed();
             si.cbSize = size_of::<SCROLLINFO>() as u32;
             si.fMask = SIF_TRACKPOS;
             GetScrollInfo(hwnd, SB_HORZ, &mut si);
 
-            let next = match code {
-                SB_LINELEFT => st.scroll_x_px - line,
-                SB_LINERIGHT => st.scroll_x_px + line,
-                SB_PAGELEFT => st.scroll_x_px - page,
-                SB_PAGERIGHT => st.scroll_x_px + page,
-                SB_THUMBTRACK | SB_THUMBPOSITION => si.nTrackPos,
-                _ => st.scroll_x_px,
+            let scrolled = {
+                let mut st = inner_rc.borrow_mut();
+                let line = dip_to_px(40.0, st.window_scale, 32);
+                let page = st.client_w_px;
+                let (img_w, _) = st.content_size_px();
+                let next = match code {
+                    SB_LINELEFT => st.scroll_x_px - line,
+                    SB_LINERIGHT => st.scroll_x_px + line,
+                    SB_PAGELEFT => st.scroll_x_px - page,
+                    SB_PAGERIGHT => st.scroll_x_px + page,
+                    SB_THUMBTRACK | SB_THUMBPOSITION => si.nTrackPos,
+                    _ => st.scroll_x_px,
+                };
+                let clamped = clamp_scroll_offset(next, img_w, page);
+                if clamped != st.scroll_x_px {
+                    st.scroll_x_px = clamped;
+                    st.dirty = true;
+                    true
+                } else {
+                    false
+                }
             };
-            let clamped = clamp_scroll_offset(next, img_w, page);
-            if clamped != st.scroll_x_px {
-                st.scroll_x_px = clamped;
-                st.update_scrollbars();
-                st.sync_inline_editor();
-                st.invalidate();
+            if scrolled {
+                apply_scrollbars(&inner_rc);
+            }
+            if scrolled || committed {
+                invalidate_hwnd(hwnd);
             }
             0
         }
         WM_MOUSEWHEEL => {
+            let committed = commit_inline_text_if_active(&inner_rc);
             let delta = (((wparam >> 16) & 0xFFFF) as u16 as i16) as i32;
             let shift = (wparam & MK_SHIFT_FLAG) != 0;
-            let mut st = inner_rc.borrow_mut();
-            let step = dip_to_px(96.0, st.window_scale, 64);
-            let offset = -(delta * step) / 120;
-            if shift {
-                let (img_w, _) = st.content_size_px();
-                let next = clamp_scroll_offset(st.scroll_x_px + offset, img_w, st.client_w_px);
-                if next != st.scroll_x_px {
-                    st.scroll_x_px = next;
-                    st.update_scrollbars();
-                    st.sync_inline_editor();
-                    st.invalidate();
+            let scrolled = {
+                let mut st = inner_rc.borrow_mut();
+                let step = dip_to_px(96.0, st.window_scale, 64);
+                let offset = -(delta * step) / 120;
+                if shift {
+                    let (img_w, _) = st.content_size_px();
+                    let next = clamp_scroll_offset(st.scroll_x_px + offset, img_w, st.client_w_px);
+                    if next != st.scroll_x_px {
+                        st.scroll_x_px = next;
+                        st.dirty = true;
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    let (_, img_h) = st.content_size_px();
+                    let next = clamp_scroll_offset(
+                        st.scroll_y_px + offset,
+                        img_h,
+                        st.viewport_height_px(),
+                    );
+                    if next != st.scroll_y_px {
+                        st.scroll_y_px = next;
+                        st.dirty = true;
+                        true
+                    } else {
+                        false
+                    }
                 }
-            } else {
-                let (_, img_h) = st.content_size_px();
-                let next =
-                    clamp_scroll_offset(st.scroll_y_px + offset, img_h, st.viewport_height_px());
-                if next != st.scroll_y_px {
-                    st.scroll_y_px = next;
-                    st.update_scrollbars();
-                    st.sync_inline_editor();
-                    st.invalidate();
-                }
+            };
+            if scrolled {
+                apply_scrollbars(&inner_rc);
+            }
+            if scrolled || committed {
+                invalidate_hwnd(hwnd);
             }
             0
         }
         WM_MOUSEHWHEEL => {
+            let committed = commit_inline_text_if_active(&inner_rc);
             let delta = (((wparam >> 16) & 0xFFFF) as u16 as i16) as i32;
-            let mut st = inner_rc.borrow_mut();
-            let step = dip_to_px(96.0, st.window_scale, 64);
-            let offset = (delta * step) / 120;
-            let (img_w, _) = st.content_size_px();
-            let next = clamp_scroll_offset(st.scroll_x_px + offset, img_w, st.client_w_px);
-            if next != st.scroll_x_px {
-                st.scroll_x_px = next;
-                st.update_scrollbars();
-                st.sync_inline_editor();
-                st.invalidate();
+            let scrolled = {
+                let mut st = inner_rc.borrow_mut();
+                let step = dip_to_px(96.0, st.window_scale, 64);
+                let offset = (delta * step) / 120;
+                let (img_w, _) = st.content_size_px();
+                let next = clamp_scroll_offset(st.scroll_x_px + offset, img_w, st.client_w_px);
+                if next != st.scroll_x_px {
+                    st.scroll_x_px = next;
+                    st.dirty = true;
+                    true
+                } else {
+                    false
+                }
+            };
+            if scrolled {
+                apply_scrollbars(&inner_rc);
+            }
+            if scrolled || committed {
+                invalidate_hwnd(hwnd);
             }
             0
         }
@@ -728,23 +892,26 @@ unsafe extern "system" fn editor_wnd_proc(
             let (x_px, y_px) = decode_lparam_point(lparam);
             SetFocus(hwnd);
 
-            let toolbar_action = {
+            let (
+                toolbar_action,
+                need_scrollbars,
+                need_sync_inline,
+                need_invalidate,
+                should_capture,
+            ) = {
                 let mut st = inner_rc.borrow_mut();
                 st.sync_edit_text_to_canvas();
                 if y_px < st.toolbar_bar_height_px() {
-                    let host_dip = PointF::new(
-                        x_px as f32 / st.window_scale,
-                        y_px as f32 / st.window_scale,
-                    );
+                    let host_dip =
+                        PointF::new(x_px as f32 / st.window_scale, y_px as f32 / st.window_scale);
                     if let Some(kind) = st.toolbar_layout.hit_test(host_dip).map(|i| i.kind) {
                         let ev = st.toolbar_model.click_item(kind);
                         match ev {
                             ToolbarEvent::ToolChanged(tool) => {
                                 st.canvas.set_tool(tool);
                                 st.recompute_toolbar_layout();
-                                st.sync_inline_editor();
-                                st.invalidate();
-                                None
+                                st.dirty = true;
+                                (None, true, true, true, false)
                             }
                             ToolbarEvent::StyleChanged => {
                                 let color = st.toolbar_model.color();
@@ -752,15 +919,14 @@ unsafe extern "system" fn editor_wnd_proc(
                                 let rmode = st.toolbar_model.redaction_mode;
                                 st.canvas.set_style(color, size, rmode);
                                 st.recompute_toolbar_layout();
-                                st.sync_inline_editor();
-                                st.invalidate();
-                                None
+                                st.dirty = true;
+                                (None, false, true, true, false)
                             }
-                            ToolbarEvent::Action(act) => Some(act),
-                            ToolbarEvent::None => None,
+                            ToolbarEvent::Action(act) => (Some(act), false, false, false, false),
+                            ToolbarEvent::None => (None, false, false, false, false),
                         }
                     } else {
-                        None
+                        (None, false, false, false, false)
                     }
                 } else {
                     let canvas_pt = st.client_px_to_canvas_dip(x_px, y_px);
@@ -770,32 +936,58 @@ unsafe extern "system" fn editor_wnd_proc(
                         ..
                     } = &mut *st;
                     let changed = canvas.mouse_down(canvas_pt, click_count, text_rasterizer);
-                    if click_count == 1 && !st.canvas.is_editing_text() {
+                    let capture = click_count == 1 && !st.canvas.is_editing_text();
+                    if capture {
                         st.dragging_canvas = true;
-                        SetCapture(hwnd);
                     }
-                    st.sync_inline_editor();
                     if changed {
-                        st.invalidate();
+                        st.dirty = true;
                     }
-                    None
+                    (None, false, true, changed, capture)
                 }
             };
+
+            if should_capture {
+                SetCapture(hwnd);
+            }
+            if need_scrollbars {
+                apply_scrollbars(&inner_rc);
+            }
+            if need_sync_inline {
+                sync_inline_editor(&inner_rc);
+            }
+            if need_invalidate {
+                invalidate_hwnd(hwnd);
+            }
 
             if let Some(action) = toolbar_action {
                 match action {
                     ToolbarAction::Undo => {
-                        let mut st = inner_rc.borrow_mut();
-                        if st.canvas.undo() {
-                            st.sync_inline_editor();
-                            st.invalidate();
+                        let changed = {
+                            let mut st = inner_rc.borrow_mut();
+                            let ok = st.canvas.undo();
+                            if ok {
+                                st.dirty = true;
+                            }
+                            ok
+                        };
+                        if changed {
+                            sync_inline_editor(&inner_rc);
+                            invalidate_hwnd(hwnd);
                         }
                     }
                     ToolbarAction::Redo => {
-                        let mut st = inner_rc.borrow_mut();
-                        if st.canvas.redo() {
-                            st.sync_inline_editor();
-                            st.invalidate();
+                        let changed = {
+                            let mut st = inner_rc.borrow_mut();
+                            let ok = st.canvas.redo();
+                            if ok {
+                                st.dirty = true;
+                            }
+                            ok
+                        };
+                        if changed {
+                            sync_inline_editor(&inner_rc);
+                            invalidate_hwnd(hwnd);
                         }
                     }
                     ToolbarAction::Cancel => {
@@ -810,33 +1002,49 @@ unsafe extern "system" fn editor_wnd_proc(
         }
         WM_MOUSEMOVE => {
             let (x_px, y_px) = decode_lparam_point(lparam);
-            let mut st = inner_rc.borrow_mut();
-            if st.dragging_canvas {
-                let shift = (wparam & MK_SHIFT_FLAG) != 0
-                    || (GetKeyState(VK_SHIFT as i32) as u16 & 0x8000) != 0;
-                let canvas_pt = st.client_px_to_canvas_dip(x_px, y_px);
-                if st.canvas.mouse_move(canvas_pt, shift) {
-                    st.invalidate();
+            let dirty_hwnd = {
+                let mut st = inner_rc.borrow_mut();
+                if st.dragging_canvas {
+                    let shift = (wparam & MK_SHIFT_FLAG) != 0
+                        || (GetKeyState(VK_SHIFT as i32) as u16 & 0x8000) != 0;
+                    let canvas_pt = st.client_px_to_canvas_dip(x_px, y_px);
+                    if st.canvas.mouse_move(canvas_pt, shift) {
+                        Some(st.mark_dirty())
+                    } else {
+                        None
+                    }
+                } else {
+                    None
                 }
+            };
+            if let Some(h) = dirty_hwnd {
+                invalidate_hwnd(h);
             }
             0
         }
         WM_LBUTTONUP => {
             let (x_px, y_px) = decode_lparam_point(lparam);
-            let was_dragging = {
+            let (was_dragging, dirty_hwnd) = {
                 let mut st = inner_rc.borrow_mut();
                 let prev = st.dragging_canvas;
                 st.dragging_canvas = false;
-                if prev {
+                let dirty = if prev {
                     let canvas_pt = st.client_px_to_canvas_dip(x_px, y_px);
                     if st.canvas.mouse_up(canvas_pt) {
-                        st.invalidate();
+                        Some(st.mark_dirty())
+                    } else {
+                        None
                     }
-                }
-                prev
+                } else {
+                    None
+                };
+                (prev, dirty)
             };
             if was_dragging {
                 ReleaseCapture();
+            }
+            if let Some(h) = dirty_hwnd {
+                invalidate_hwnd(h);
             }
             0
         }
@@ -858,24 +1066,37 @@ unsafe extern "system" fn editor_wnd_proc(
                 match vk {
                     0x5A => {
                         // Ctrl+Z / Ctrl+Shift+Z
-                        let mut st = inner_rc.borrow_mut();
-                        let changed = if shift {
-                            st.canvas.redo()
-                        } else {
-                            st.canvas.undo()
+                        let changed = {
+                            let mut st = inner_rc.borrow_mut();
+                            let ok = if shift {
+                                st.canvas.redo()
+                            } else {
+                                st.canvas.undo()
+                            };
+                            if ok {
+                                st.dirty = true;
+                            }
+                            ok
                         };
                         if changed {
-                            st.sync_inline_editor();
-                            st.invalidate();
+                            sync_inline_editor(&inner_rc);
+                            invalidate_hwnd(hwnd);
                         }
                         return 0;
                     }
                     0x59 => {
                         // Ctrl+Y -> Redo
-                        let mut st = inner_rc.borrow_mut();
-                        if st.canvas.redo() {
-                            st.sync_inline_editor();
-                            st.invalidate();
+                        let changed = {
+                            let mut st = inner_rc.borrow_mut();
+                            let ok = st.canvas.redo();
+                            if ok {
+                                st.dirty = true;
+                            }
+                            ok
+                        };
+                        if changed {
+                            sync_inline_editor(&inner_rc);
+                            invalidate_hwnd(hwnd);
                         }
                         return 0;
                     }
@@ -899,54 +1120,65 @@ unsafe extern "system" fn editor_wnd_proc(
             }
 
             let step = if shift { 10.0 } else { 1.0 };
-            match vk {
+            let dirty_hwnd = match vk {
                 VK_ESCAPE => {
-                    let deselected = {
-                        let mut st = inner_rc.borrow_mut();
-                        let ok = st.canvas.deselect();
-                        if ok {
-                            st.invalidate();
-                        }
-                        ok
-                    };
-                    if !deselected {
-                        PostMessageW(hwnd, WM_CLOSE, 0, 0);
+                    // Match macOS EditorWindow.swift: Esc only deselects the active annotation
+                    // so a user never loses a stitched long screenshot accidentally.
+                    let mut st = inner_rc.borrow_mut();
+                    if st.canvas.deselect() {
+                        Some(st.mark_dirty())
+                    } else {
+                        None
                     }
                 }
                 VK_RETURN => {
                     export_and_close(&inner_rc, ExportAction::Done);
+                    None
                 }
                 VK_DELETE | VK_BACK => {
                     let mut st = inner_rc.borrow_mut();
                     if st.canvas.delete_selected() {
-                        st.invalidate();
+                        Some(st.mark_dirty())
+                    } else {
+                        None
                     }
                 }
                 VK_LEFT => {
                     let mut st = inner_rc.borrow_mut();
                     if st.canvas.nudge_selected(-step, 0.0) {
-                        st.invalidate();
+                        Some(st.mark_dirty())
+                    } else {
+                        None
                     }
                 }
                 VK_RIGHT => {
                     let mut st = inner_rc.borrow_mut();
                     if st.canvas.nudge_selected(step, 0.0) {
-                        st.invalidate();
+                        Some(st.mark_dirty())
+                    } else {
+                        None
                     }
                 }
                 VK_UP => {
                     let mut st = inner_rc.borrow_mut();
                     if st.canvas.nudge_selected(0.0, -step) {
-                        st.invalidate();
+                        Some(st.mark_dirty())
+                    } else {
+                        None
                     }
                 }
                 VK_DOWN => {
                     let mut st = inner_rc.borrow_mut();
                     if st.canvas.nudge_selected(0.0, step) {
-                        st.invalidate();
+                        Some(st.mark_dirty())
+                    } else {
+                        None
                     }
                 }
                 _ => return DefWindowProcW(hwnd, msg, wparam, lparam),
+            };
+            if let Some(h) = dirty_hwnd {
+                invalidate_hwnd(h);
             }
             0
         }
@@ -954,35 +1186,40 @@ unsafe extern "system" fn editor_wnd_proc(
             let code = ((wparam >> 16) & 0xFFFF) as u32;
             let ctrl_hwnd = lparam as HWND;
             if code == EN_CHANGE {
-                let mut st = inner_rc.borrow_mut();
-                let matches = st
-                    .inline_edit
-                    .as_ref()
-                    .is_some_and(|e| e.hwnd() == ctrl_hwnd && !e.is_suppressing_change());
+                let matches = {
+                    let mut st = inner_rc.borrow_mut();
+                    let ok = st
+                        .inline_edit
+                        .as_ref()
+                        .is_some_and(|e| e.hwnd() == ctrl_hwnd && !e.is_suppressing_change());
+                    if ok {
+                        st.sync_edit_text_to_canvas();
+                        st.dirty = true;
+                    }
+                    ok
+                };
                 if matches {
-                    st.sync_edit_text_to_canvas();
-                    st.sync_inline_editor();
-                    st.invalidate();
+                    sync_inline_editor(&inner_rc);
+                    invalidate_hwnd(hwnd);
                 }
             }
             0
         }
         WM_CTLCOLOREDIT => {
-            if let Ok(st) = inner_rc.try_borrow() {
-                if let Some(edit) = &st.inline_edit {
-                    if edit.hwnd() == lparam as HWND {
-                        return edit.handle_ctlcolor(wparam as HDC);
-                    }
-                }
+            if let Some(color) = edit_color.get() {
+                return apply_ctlcolor(wparam as HDC, color);
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_INLINE_EDIT_COMMIT => {
-            let mut st = inner_rc.borrow_mut();
-            st.sync_edit_text_to_canvas();
-            let _ = st.canvas.commit_text();
-            st.sync_inline_editor();
-            st.invalidate();
+            {
+                let mut st = inner_rc.borrow_mut();
+                st.sync_edit_text_to_canvas();
+                let _ = st.canvas.commit_text();
+                st.dirty = true;
+            }
+            sync_inline_editor(&inner_rc);
+            invalidate_hwnd(hwnd);
             0
         }
         WM_INLINE_EDIT_REPAINT_BG => {
@@ -995,9 +1232,12 @@ unsafe extern "system" fn editor_wnd_proc(
             0
         }
         WM_CLOSE => {
-            if let Some(edit) = inner_rc.borrow_mut().inline_edit.take() {
+            // Bind outside `if let` so the RefMut drops strictly BEFORE `edit.destroy()`.
+            let edit = inner_rc.borrow_mut().inline_edit.take();
+            if let Some(edit) = edit {
                 edit.destroy();
             }
+            edit_color.set(None);
             DestroyWindow(hwnd);
             0
         }

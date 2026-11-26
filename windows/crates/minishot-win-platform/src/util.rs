@@ -47,9 +47,7 @@ pub fn checked_rgba_byte_len(width: u32, height: u32) -> Result<usize, PlatformE
         .checked_mul(height as usize)
         .and_then(|px| px.checked_mul(4))
         .ok_or_else(|| {
-            PlatformError::Capture(format!(
-                "image buffer size overflow for {width}x{height}"
-            ))
+            PlatformError::Capture(format!("image buffer size overflow for {width}x{height}"))
         })
 }
 
@@ -76,7 +74,7 @@ pub fn bgra_top_down_to_rgba_opaque(
         dst[0] = src[2]; // R
         dst[1] = src[1]; // G
         dst[2] = src[0]; // B
-        dst[3] = 255;    // Opaque alpha
+        dst[3] = 255; // Opaque alpha
     }
     Ok(RgbaImage::new(width, height, rgba)?)
 }
@@ -266,6 +264,71 @@ pub fn split_scroll_deltas(total_delta: i32, chunks: u32) -> Vec<i32> {
         }
     }
     out
+}
+
+/// Sleeps up to `duration_ms` in small slices, returning `false` immediately if `stop_flag` becomes `true`.
+pub fn sleep_cancellable(duration_ms: u64, stop_flag: &std::sync::atomic::AtomicBool) -> bool {
+    use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
+
+    if stop_flag.load(Ordering::SeqCst) {
+        return false;
+    }
+    if duration_ms == 0 {
+        return true;
+    }
+    let deadline = Instant::now() + Duration::from_millis(duration_ms);
+    while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+        if stop_flag.load(Ordering::SeqCst) {
+            return false;
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(10)));
+    }
+    !stop_flag.load(Ordering::SeqCst)
+}
+
+/// Runs a cancellable chunked scroll sequence using injected cursor/wheel/sleep callbacks.
+/// Returns `true` if the full scroll + post-delay completed without cancellation.
+#[allow(clippy::too_many_arguments)]
+pub fn run_chunked_scroll_with<FM, FW, FS>(
+    cursor_x: i32,
+    cursor_y: i32,
+    total_delta: i32,
+    chunks: u32,
+    chunk_delay_ms: u64,
+    post_delay_ms: u64,
+    stop_flag: &std::sync::atomic::AtomicBool,
+    mut move_cursor: FM,
+    mut send_wheel: FW,
+    mut sleep_ms: FS,
+) -> bool
+where
+    FM: FnMut(i32, i32),
+    FW: FnMut(i32),
+    FS: FnMut(u64, &std::sync::atomic::AtomicBool) -> bool,
+{
+    use std::sync::atomic::Ordering;
+
+    if stop_flag.load(Ordering::SeqCst) {
+        return false;
+    }
+    move_cursor(cursor_x, cursor_y);
+
+    let deltas = split_scroll_deltas(total_delta, chunks);
+    for delta in deltas {
+        if stop_flag.load(Ordering::SeqCst) {
+            return false;
+        }
+        send_wheel(delta);
+        if chunk_delay_ms > 0 && !sleep_ms(chunk_delay_ms, stop_flag) {
+            return false;
+        }
+    }
+
+    if post_delay_ms > 0 && !sleep_ms(post_delay_ms, stop_flag) {
+        return false;
+    }
+    !stop_flag.load(Ordering::SeqCst)
 }
 
 /// Returns `true` for Windows desktop/shell window classes excluded from hover snapping.

@@ -17,9 +17,7 @@ use windows_sys::Win32::Graphics::Gdi::{
 };
 
 use crate::raii::{MemoryDc, OwnedBitmap, OwnedFont, SelectedObject};
-use crate::util::{
-    checked_rgba_byte_len, normalize_line_breaks, tint_white_on_black_bgra_to_rgba,
-};
+use crate::util::{checked_rgba_byte_len, normalize_line_breaks, tint_white_on_black_bgra_to_rgba};
 use crate::{to_wide_null, PlatformError};
 
 const UI_FONT_FAMILY: &str = "Segoe UI";
@@ -75,11 +73,7 @@ fn query_text_metrics(dc: &MemoryDc) -> Option<TEXTMETRICW> {
     }
 }
 
-fn measure_lines_px(
-    dc: &MemoryDc,
-    lines: &[&str],
-    font_size_px: i32,
-) -> (i32, i32, i32) {
+fn measure_lines_px(dc: &MemoryDc, lines: &[&str], font_size_px: i32) -> (i32, i32, i32) {
     let tm = query_text_metrics(dc);
     let line_height_px = tm
         .map(|m| m.tmHeight.saturating_add(m.tmExternalLeading))

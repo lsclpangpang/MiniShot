@@ -30,9 +30,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     ShowWindow, BM_GETCHECK, BM_SETCHECK, BN_CLICKED, BS_AUTOCHECKBOX, BS_PUSHBUTTON,
     CBN_SELCHANGE, CBS_DROPDOWNLIST, CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL, ES_AUTOHSCROLL,
     ES_READONLY, GWLP_USERDATA, HMENU, IDC_ARROW, MB_OK, SW_RESTORE, SW_SHOW, WA_INACTIVE,
-    WM_ACTIVATE, WM_CLOSE, WM_COMMAND, WM_CTLCOLORSTATIC, WM_DESTROY, WM_KEYDOWN, WM_NCDESTROY,
-    WM_SETFONT, WM_SYSKEYDOWN, WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_OVERLAPPED,
-    WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    WM_ACTIVATE, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CTLCOLORSTATIC, WM_DESTROY, WM_KEYDOWN,
+    WM_NCDESTROY, WM_SETFONT, WM_SYSCHAR, WM_SYSKEYDOWN, WNDCLASSEXW, WS_BORDER, WS_CAPTION,
+    WS_CHILD, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 
 const SS_LEFT_STYLE: u32 = 0x0000;
@@ -70,6 +70,7 @@ struct SettingsInner {
     hwnd: HWND,
     settings: Settings,
     recording: Option<HotKeySlot>,
+    suppress_next_syschar: bool,
     btn_capture_hk: HWND,
     btn_scroll_hk: HWND,
     combo_done: HWND,
@@ -84,6 +85,7 @@ struct SettingsInner {
     bg_brush: HBRUSH,
     on_change: Box<dyn Fn(Settings)>,
     on_suspend_hotkeys: Box<dyn Fn(bool)>,
+    on_close: Option<Box<dyn FnOnce()>>,
 }
 
 pub struct SettingsWindowHost {
@@ -97,6 +99,7 @@ impl SettingsWindowHost {
         current: &Settings,
         on_change: Box<dyn Fn(Settings)>,
         on_suspend_hotkeys: Box<dyn Fn(bool)>,
+        on_close: Box<dyn FnOnce()>,
     ) -> Option<Self> {
         if !register_settings_class() {
             return None;
@@ -176,7 +179,15 @@ impl SettingsWindowHost {
         );
         y += header_h + dip_to_px(6.0, scale, 4);
 
-        create_label(hwnd, "截图：", pad_x, y + dip_to_px(3.0, scale, 2), label_w, row_h, font_regular);
+        create_label(
+            hwnd,
+            "截图：",
+            pad_x,
+            y + dip_to_px(3.0, scale, 2),
+            label_w,
+            row_h,
+            font_regular,
+        );
         let btn_capture_hk = create_button(
             hwnd,
             &settings.capture_hotkey.display,
@@ -190,7 +201,15 @@ impl SettingsWindowHost {
         );
         y += row_step;
 
-        create_label(hwnd, "长截图：", pad_x, y + dip_to_px(3.0, scale, 2), label_w, row_h, font_regular);
+        create_label(
+            hwnd,
+            "长截图：",
+            pad_x,
+            y + dip_to_px(3.0, scale, 2),
+            label_w,
+            row_h,
+            font_regular,
+        );
         let btn_scroll_hk = create_button(
             hwnd,
             &settings.scroll_hotkey.display,
@@ -216,7 +235,15 @@ impl SettingsWindowHost {
         );
         y += header_h + dip_to_px(6.0, scale, 4);
 
-        create_label(hwnd, "截图完成后：", pad_x, y + dip_to_px(3.0, scale, 2), label_w, row_h, font_regular);
+        create_label(
+            hwnd,
+            "截图完成后：",
+            pad_x,
+            y + dip_to_px(3.0, scale, 2),
+            label_w,
+            row_h,
+            font_regular,
+        );
         let combo_done = create_combobox(
             hwnd,
             ctrl_x,
@@ -234,7 +261,15 @@ impl SettingsWindowHost {
         }
         y += row_step;
 
-        create_label(hwnd, "图片格式：", pad_x, y + dip_to_px(3.0, scale, 2), label_w, row_h, font_regular);
+        create_label(
+            hwnd,
+            "图片格式：",
+            pad_x,
+            y + dip_to_px(3.0, scale, 2),
+            label_w,
+            row_h,
+            font_regular,
+        );
         let combo_format = create_combobox(
             hwnd,
             ctrl_x,
@@ -252,7 +287,15 @@ impl SettingsWindowHost {
         }
         y += row_step;
 
-        create_label(hwnd, "保存位置：", pad_x, y + dip_to_px(3.0, scale, 2), label_w, row_h, font_regular);
+        create_label(
+            hwnd,
+            "保存位置：",
+            pad_x,
+            y + dip_to_px(3.0, scale, 2),
+            label_w,
+            row_h,
+            font_regular,
+        );
         let browse_w = dip_to_px(76.0, scale, 64);
         let edit_w = (ctrl_w - browse_w - dip_to_px(8.0, scale, 6)).max(80);
         let edit_save_dir = create_readonly_edit(
@@ -290,7 +333,15 @@ impl SettingsWindowHost {
         );
         y += header_h + dip_to_px(6.0, scale, 4);
 
-        create_label(hwnd, "滚动方式：", pad_x, y + dip_to_px(3.0, scale, 2), label_w, row_h, font_regular);
+        create_label(
+            hwnd,
+            "滚动方式：",
+            pad_x,
+            y + dip_to_px(3.0, scale, 2),
+            label_w,
+            row_h,
+            font_regular,
+        );
         let combo_scroll = create_combobox(
             hwnd,
             ctrl_x,
@@ -348,6 +399,7 @@ impl SettingsWindowHost {
             hwnd,
             settings,
             recording: None,
+            suppress_next_syschar: false,
             btn_capture_hk,
             btn_scroll_hk,
             combo_done,
@@ -362,6 +414,7 @@ impl SettingsWindowHost {
             bg_brush,
             on_change,
             on_suspend_hotkeys,
+            on_close: Some(on_close),
         }));
 
         let ctx_ptr = Box::into_raw(Box::new(Rc::clone(&inner)));
@@ -422,7 +475,11 @@ fn pick_monitor_for_settings() -> (minishot_core::RectI, f32) {
             let chosen = cursor
                 .and_then(|pt| monitors.iter().find(|m| m.bounds_px.contains_point(pt)))
                 .unwrap_or(&monitors[0]);
-            let s = if chosen.scale > 0.0 { chosen.scale } else { 1.0 };
+            let s = if chosen.scale > 0.0 {
+                chosen.scale
+            } else {
+                1.0
+            };
             return (chosen.work_area_px, s);
         }
     }
@@ -430,55 +487,56 @@ fn pick_monitor_for_settings() -> (minishot_core::RectI, f32) {
 }
 
 fn stop_recording(inner_rc: &Rc<RefCell<SettingsInner>>) {
-    let was_recording = {
+    let restore = {
         let mut st = inner_rc.borrow_mut();
-        if let Some(slot) = st.recording.take() {
-            match slot {
-                HotKeySlot::Capture => {
-                    set_window_text(st.btn_capture_hk, &st.settings.capture_hotkey.display);
-                }
-                HotKeySlot::Scroll => {
-                    set_window_text(st.btn_scroll_hk, &st.settings.scroll_hotkey.display);
-                }
-            }
-            true
-        } else {
-            false
-        }
+        st.suppress_next_syschar = false;
+        st.recording.take().map(|slot| match slot {
+            HotKeySlot::Capture => (
+                st.btn_capture_hk,
+                st.settings.capture_hotkey.display.clone(),
+            ),
+            HotKeySlot::Scroll => (st.btn_scroll_hk, st.settings.scroll_hotkey.display.clone()),
+        })
     };
-    if was_recording {
+    if let Some((btn_hwnd, display)) = restore {
+        set_window_text(btn_hwnd, &display);
         let st = inner_rc.borrow();
         (st.on_suspend_hotkeys)(false);
     }
 }
 
 fn start_recording(inner_rc: &Rc<RefCell<SettingsInner>>, slot: HotKeySlot) {
-    let (should_suspend, hwnd) = {
+    let action = {
         let mut st = inner_rc.borrow_mut();
         if st.recording == Some(slot) {
-            drop(st);
-            stop_recording(inner_rc);
-            return;
+            None
+        } else {
+            let already_suspended = st.recording.is_some();
+            let prev_restore = st.recording.map(|prev| match prev {
+                HotKeySlot::Capture => (
+                    st.btn_capture_hk,
+                    st.settings.capture_hotkey.display.clone(),
+                ),
+                HotKeySlot::Scroll => (st.btn_scroll_hk, st.settings.scroll_hotkey.display.clone()),
+            });
+            st.recording = Some(slot);
+            let target_btn = match slot {
+                HotKeySlot::Capture => st.btn_capture_hk,
+                HotKeySlot::Scroll => st.btn_scroll_hk,
+            };
+            Some((!already_suspended, st.hwnd, prev_restore, target_btn))
         }
-        // Restore previously recording button text if switching directly between slots.
-        let already_suspended = st.recording.is_some();
-        if let Some(prev) = st.recording {
-            match prev {
-                HotKeySlot::Capture => {
-                    set_window_text(st.btn_capture_hk, &st.settings.capture_hotkey.display);
-                }
-                HotKeySlot::Scroll => {
-                    set_window_text(st.btn_scroll_hk, &st.settings.scroll_hotkey.display);
-                }
-            }
-        }
-        st.recording = Some(slot);
-        match slot {
-            HotKeySlot::Capture => set_window_text(st.btn_capture_hk, "请按下快捷键…"),
-            HotKeySlot::Scroll => set_window_text(st.btn_scroll_hk, "请按下快捷键…"),
-        }
-        (!already_suspended, st.hwnd)
     };
+
+    let Some((should_suspend, hwnd, prev_restore, target_btn)) = action else {
+        stop_recording(inner_rc);
+        return;
+    };
+
+    if let Some((btn_hwnd, display)) = prev_restore {
+        set_window_text(btn_hwnd, &display);
+    }
+    set_window_text(target_btn, "请按下快捷键…");
 
     if should_suspend {
         let st = inner_rc.borrow();
@@ -505,27 +563,33 @@ fn handle_recorded_key(inner_rc: &Rc<RefCell<SettingsInner>>, vk: u32) -> bool {
 
     let modifiers = current_modifiers();
     let Some(combo) = KeyCombo::from_vk_and_modifiers(vk, modifiers) else {
+        inner_rc.borrow_mut().suppress_next_syschar = true;
         unsafe {
             MessageBeep(MB_OK);
         }
         return true;
     };
 
-    let updated = {
+    let (btn_hwnd, display, updated) = {
         let mut st = inner_rc.borrow_mut();
         st.recording = None;
-        match slot {
+        // Suppress the trailing WM_SYSCHAR / WM_CHAR queued by TranslateMessage for Alt+<key>.
+        st.suppress_next_syschar = true;
+        let display = combo.display.clone();
+        let btn_hwnd = match slot {
             HotKeySlot::Capture => {
-                set_window_text(st.btn_capture_hk, &combo.display);
                 st.settings.capture_hotkey = combo;
+                st.btn_capture_hk
             }
             HotKeySlot::Scroll => {
-                set_window_text(st.btn_scroll_hk, &combo.display);
                 st.settings.scroll_hotkey = combo;
+                st.btn_scroll_hk
             }
-        }
-        st.settings.clone()
+        };
+        (btn_hwnd, display, st.settings.clone())
     };
+
+    set_window_text(btn_hwnd, &display);
 
     // Emit updated settings first, then resume global hotkeys with the updated combination.
     {
@@ -613,15 +677,7 @@ fn create_segoe_font(dip: f32, scale: f32, weight: i32) -> HFONT {
     }
 }
 
-fn create_label(
-    parent: HWND,
-    text: &str,
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
-    font: HFONT,
-) -> HWND {
+fn create_label(parent: HWND, text: &str, x: i32, y: i32, w: i32, h: i32, font: HFONT) -> HWND {
     let cls = to_wide_null("STATIC");
     let wide = to_wide_null(text);
     unsafe {
@@ -787,7 +843,7 @@ unsafe extern "system" fn settings_wnd_proc(
     if msg == WM_NCDESTROY {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
         let inner = Box::from_raw(ctx_ptr);
-        if let Ok(mut st) = inner.try_borrow_mut() {
+        let on_close = if let Ok(mut st) = inner.try_borrow_mut() {
             for f in [st.font_regular, st.font_header, st.font_caption] {
                 if !f.is_null() {
                     DeleteObject(f as HGDIOBJ);
@@ -800,6 +856,12 @@ unsafe extern "system" fn settings_wnd_proc(
             st.font_header = ptr::null_mut();
             st.font_caption = ptr::null_mut();
             st.bg_brush = ptr::null_mut();
+            st.on_close.take()
+        } else {
+            None
+        };
+        if let Some(cb) = on_close {
+            cb();
         }
         return DefWindowProcW(hwnd, msg, wparam, lparam);
     }
@@ -828,6 +890,16 @@ unsafe extern "system" fn settings_wnd_proc(
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
+        WM_SYSCHAR | WM_CHAR => {
+            let suppress = {
+                let mut st = inner_rc.borrow_mut();
+                st.recording.is_some() || std::mem::take(&mut st.suppress_next_syschar)
+            };
+            if suppress {
+                return 0;
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
         WM_ACTIVATE => {
             if (wparam & 0xFFFF) as u32 == WA_INACTIVE {
                 stop_recording(&inner_rc);
@@ -846,15 +918,18 @@ unsafe extern "system" fn settings_wnd_proc(
                 }
                 (ID_COMBO_DONE, CBN_SELCHANGE) => {
                     stop_recording(&inner_rc);
-                    let idx = SendMessageW(inner_rc.borrow().combo_done, CB_GETCURSEL, 0, 0);
+                    let combo = inner_rc.borrow().combo_done;
+                    let idx = SendMessageW(combo, CB_GETCURSEL, 0, 0);
                     if idx >= 0 && (idx as usize) < DoneAction::ALL.len() {
-                        inner_rc.borrow_mut().settings.after_capture = DoneAction::ALL[idx as usize];
+                        inner_rc.borrow_mut().settings.after_capture =
+                            DoneAction::ALL[idx as usize];
                         emit_settings_change(&inner_rc);
                     }
                 }
                 (ID_COMBO_FORMAT, CBN_SELCHANGE) => {
                     stop_recording(&inner_rc);
-                    let idx = SendMessageW(inner_rc.borrow().combo_format, CB_GETCURSEL, 0, 0);
+                    let combo = inner_rc.borrow().combo_format;
+                    let idx = SendMessageW(combo, CB_GETCURSEL, 0, 0);
                     if idx >= 0 && (idx as usize) < ImageFormat::ALL.len() {
                         inner_rc.borrow_mut().settings.image_format =
                             ImageFormat::ALL[idx as usize];
@@ -864,26 +939,30 @@ unsafe extern "system" fn settings_wnd_proc(
                 (ID_BTN_BROWSE, BN_CLICKED) => {
                     stop_recording(&inner_rc);
                     // Drop RefCell borrow before running modal folder picker.
-                    let current_dir = inner_rc.borrow().settings.save_directory.clone();
-                    if let Some(chosen) = pick_folder(hwnd, "选择截图保存位置", Some(&current_dir)) {
-                        {
-                            let mut st = inner_rc.borrow_mut();
-                            set_window_text(st.edit_save_dir, &chosen.to_string_lossy());
-                            st.settings.save_directory = chosen;
-                        }
+                    let (current_dir, edit_hwnd) = {
+                        let st = inner_rc.borrow();
+                        (st.settings.save_directory.clone(), st.edit_save_dir)
+                    };
+                    if let Some(chosen) = pick_folder(hwnd, "选择截图保存位置", Some(&current_dir))
+                    {
+                        let text = chosen.to_string_lossy().into_owned();
+                        inner_rc.borrow_mut().settings.save_directory = chosen;
+                        set_window_text(edit_hwnd, &text);
                         emit_settings_change(&inner_rc);
                     }
                 }
                 (ID_COMBO_SCROLL, CBN_SELCHANGE) => {
                     stop_recording(&inner_rc);
-                    let idx = SendMessageW(inner_rc.borrow().combo_scroll, CB_GETCURSEL, 0, 0);
+                    let combo = inner_rc.borrow().combo_scroll;
+                    let idx = SendMessageW(combo, CB_GETCURSEL, 0, 0);
                     if idx >= 0 && (idx as usize) < ScrollMode::ALL.len() {
                         let mode = ScrollMode::ALL[idx as usize];
-                        {
+                        let hint_hwnd = {
                             let mut st = inner_rc.borrow_mut();
                             st.settings.scroll_mode = mode;
-                            set_window_text(st.lbl_scroll_hint, scroll_mode_hint(mode));
-                        }
+                            st.lbl_scroll_hint
+                        };
+                        set_window_text(hint_hwnd, scroll_mode_hint(mode));
                         emit_settings_change(&inner_rc);
                     }
                 }

@@ -10,8 +10,8 @@ use minishot_win_platform::to_wide_null;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     CreateFontW, DeleteObject, GetStockObject, InvalidateRect, MapWindowPoints, SetBkMode,
-    SetTextColor, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH,
-    FF_SWISS, FW_NORMAL, HDC, HFONT, HGDIOBJ, NULL_BRUSH, OUT_DEFAULT_PRECIS, TRANSPARENT,
+    SetTextColor, ANTIALIASED_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH,
+    FF_SWISS, FW_BOLD, HDC, HFONT, HGDIOBJ, NULL_BRUSH, OUT_TT_PRECIS, TRANSPARENT,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::EM_SETSEL;
@@ -21,9 +21,9 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallWindowProcW, CreateWindowExW, DestroyWindow, GetWindowLongPtrW, GetWindowRect,
     GetWindowTextLengthW, GetWindowTextW, MoveWindow, PostMessageW, SendMessageW,
-    SetWindowLongPtrW, SetWindowTextW, ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_MULTILINE,
-    ES_WANTRETURN, GWLP_USERDATA, GWLP_WNDPROC, WM_APP, WM_CHAR, WM_KEYDOWN, WM_NCDESTROY,
-    WM_SETFONT, WNDPROC, WS_CHILD, WS_VISIBLE,
+    SetWindowLongPtrW, SetWindowTextW, ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_MULTILINE, ES_WANTRETURN,
+    GWLP_USERDATA, GWLP_WNDPROC, WM_APP, WM_CHAR, WM_KEYDOWN, WM_NCDESTROY, WM_SETFONT, WNDPROC,
+    WS_CHILD, WS_VISIBLE,
 };
 
 use crate::common::{crlf_to_lf, lf_to_crlf};
@@ -262,15 +262,9 @@ impl InlineTextEditor {
 
     /// Handles parent `WM_CTLCOLOREDIT` so the inline `EDIT` renders in the active annotation color
     /// with a transparent background over the frozen screenshot/canvas.
+    #[allow(dead_code)]
     pub fn handle_ctlcolor(&self, hdc: HDC) -> LRESULT {
-        unsafe {
-            let colorref = (self.color.r as u32)
-                | ((self.color.g as u32) << 8)
-                | ((self.color.b as u32) << 16);
-            SetTextColor(hdc, colorref);
-            SetBkMode(hdc, TRANSPARENT as i32);
-            GetStockObject(NULL_BRUSH) as LRESULT
-        }
+        apply_ctlcolor(hdc, self.color)
     }
 
     /// Destroys the child `EDIT` window and returns focus to its parent.
@@ -325,23 +319,36 @@ fn logical_to_parent_rect(rect_logical: RectF, origin_offset_px: PointF, scale: 
     }
 }
 
+/// Applies transparent background + annotation foreground color in `WM_CTLCOLOREDIT`
+/// without requiring any `RefCell` borrow on parent window state.
+pub fn apply_ctlcolor(hdc: HDC, color: AnnotationColor) -> LRESULT {
+    unsafe {
+        let colorref = (color.r as u32) | ((color.g as u32) << 8) | ((color.b as u32) << 16);
+        SetTextColor(hdc, colorref);
+        SetBkMode(hdc, TRANSPARENT as i32);
+        GetStockObject(NULL_BRUSH) as LRESULT
+    }
+}
+
 fn create_annotation_font(size: SizeLevel, scale: f32) -> HFONT {
-    let px_height = -((TEXT_SIZES[size.index()] * scale).round().max(12.0) as i32);
-    let face = to_wide_null("Microsoft YaHei UI");
+    // Match `GdiTextRasterizer` (`Segoe UI`, `FW_BOLD`, `ANTIALIASED_QUALITY`) so live inline
+    // editing metrics and appearance stay aligned with committed rasterized text annotations.
+    let px_height = -((TEXT_SIZES[size.index()] * scale).round().max(1.0) as i32);
+    let face = to_wide_null("Segoe UI");
     unsafe {
         CreateFontW(
             px_height,
             0,
             0,
             0,
-            FW_NORMAL as i32,
+            FW_BOLD as i32,
             0,
             0,
             0,
             DEFAULT_CHARSET as u32,
-            OUT_DEFAULT_PRECIS as u32,
+            OUT_TT_PRECIS as u32,
             CLIP_DEFAULT_PRECIS as u32,
-            CLEARTYPE_QUALITY as u32,
+            ANTIALIASED_QUALITY as u32,
             (DEFAULT_PITCH | FF_SWISS) as u32,
             face.as_ptr(),
         )
@@ -387,7 +394,12 @@ unsafe extern "system" fn edit_subclass_proc(
             // Refresh parent backdrop around the edit box during live CJK IME composition.
             let mut wr: RECT = std::mem::zeroed();
             if GetWindowRect(hwnd, &mut wr) != 0 {
-                MapWindowPoints(ptr::null_mut(), parent_hwnd, &mut wr as *mut RECT as *mut _, 2);
+                MapWindowPoints(
+                    ptr::null_mut(),
+                    parent_hwnd,
+                    &mut wr as *mut RECT as *mut _,
+                    2,
+                );
                 let expanded = RECT {
                     left: wr.left - 8,
                     top: wr.top - 8,

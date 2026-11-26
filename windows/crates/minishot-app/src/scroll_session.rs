@@ -5,6 +5,7 @@
 //! capture execution.
 
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::mem::size_of;
 use std::ptr;
 use std::rc::Rc;
@@ -43,8 +44,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     ShowWindow, BN_CLICKED, BS_DEFPUSHBUTTON, BS_PUSHBUTTON, GWLP_USERDATA, IDC_ARROW,
     SW_SHOWNOACTIVATE, WM_APP, WM_CLOSE, WM_COMMAND, WM_CTLCOLORSTATIC, WM_ERASEBKGND,
     WM_NCDESTROY, WM_PAINT, WM_SETFONT, WM_TIMER, WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
-    WS_VISIBLE,
+    WS_CLIPCHILDREN, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
 };
 
 const SS_LEFT_STYLE: u32 = 0x0000;
@@ -104,6 +105,7 @@ struct ScrollSessionInner {
     mode: ScrollMode,
     grabber: Option<RegionGrabber>,
     pipeline: Arc<Mutex<Option<StitchPipeline>>>,
+    worker_updates: Arc<Mutex<VecDeque<WorkerUpdate>>>,
     stop_flag: Arc<AtomicBool>,
     last_preview: Instant,
     on_finish: Option<Box<dyn FnOnce(Option<ScrollResult>)>>,
@@ -158,7 +160,7 @@ impl ScrollSessionHost {
         let y_buttons = y_hint + hint_h + gap;
         let client_h = y_buttons + btn_h + margin;
 
-        let panel_style = WS_POPUP | WS_CAPTION | WS_BORDER;
+        let panel_style = WS_POPUP | WS_CAPTION | WS_BORDER | WS_CLIPCHILDREN;
         let panel_ex_style = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
         let dpi = (scale * 96.0).round().max(96.0) as u32;
         let mut adj = RECT {
@@ -304,6 +306,7 @@ impl ScrollSessionHost {
             mode,
             grabber: None,
             pipeline: Arc::new(Mutex::new(None)),
+            worker_updates: Arc::new(Mutex::new(VecDeque::new())),
             stop_flag: Arc::new(AtomicBool::new(false)),
             last_preview: Instant::now() - Duration::from_secs(10),
             on_finish: Some(on_finish),
@@ -395,25 +398,16 @@ fn finish_session(session: &Rc<RefCell<ScrollSessionInner>>, cancelled: bool) {
     }
 }
 
+fn set_label_text_hwnd(hwnd: HWND, text: &str) {
+    if !hwnd.is_null() {
+        let wide = to_wide_null(text);
+        unsafe {
+            SetWindowTextW(hwnd, wide.as_ptr());
+        }
+    }
+}
+
 impl ScrollSessionInner {
-    fn set_status_text(&self, text: &str) {
-        if !self.status_hwnd.is_null() {
-            let wide = to_wide_null(text);
-            unsafe {
-                SetWindowTextW(self.status_hwnd, wide.as_ptr());
-            }
-        }
-    }
-
-    fn set_warning_text(&self, text: Option<&str>) {
-        if !self.warning_hwnd.is_null() {
-            let wide = to_wide_null(text.unwrap_or(""));
-            unsafe {
-                SetWindowTextW(self.warning_hwnd, wide.as_ptr());
-            }
-        }
-    }
-
     fn update_preview_image(&mut self, thumb: &RgbaImage) {
         match &mut self.preview_surface {
             Some(surf) => surf.copy_from_rgba(thumb),
@@ -464,17 +458,27 @@ fn handle_settle_timer(session: &Rc<RefCell<ScrollSessionInner>>) {
             inner.panel_hwnd,
             inner.layout.preview_w_px,
             Arc::clone(&inner.pipeline),
+            Arc::clone(&inner.worker_updates),
             Arc::clone(&inner.stop_flag),
         )
     };
 
-    let (selection_px, mode, scale, panel_hwnd, preview_w_px, pipeline_arc, stop_flag) = init_info;
+    let (
+        selection_px,
+        mode,
+        scale,
+        panel_hwnd,
+        preview_w_px,
+        pipeline_arc,
+        worker_updates,
+        stop_flag,
+    ) = init_info;
 
     let grabber = match RegionGrabber::new(selection_px) {
         Ok(g) => g,
         Err(err) => {
-            show_error(ptr::null_mut(), "长截图失败", &err.to_string());
             finish_session(session, true);
+            show_error(ptr::null_mut(), "长截图失败", &err.to_string());
             return;
         }
     };
@@ -482,15 +486,15 @@ fn handle_settle_timer(session: &Rc<RefCell<ScrollSessionInner>>) {
     let first = match grabber.capture() {
         Ok(img) => img,
         Err(err) => {
-            show_error(ptr::null_mut(), "长截图失败", &err.to_string());
             finish_session(session, true);
+            show_error(ptr::null_mut(), "长截图失败", &err.to_string());
             return;
         }
     };
 
     let Some(pipeline) = StitchPipeline::new(first, StitchConfig::default()) else {
-        show_error(ptr::null_mut(), "长截图失败", "无法初始化拼接引擎。");
         finish_session(session, true);
+        show_error(ptr::null_mut(), "长截图失败", "无法初始化拼接引擎。");
         return;
     };
 
@@ -499,14 +503,13 @@ fn handle_settle_timer(session: &Rc<RefCell<ScrollSessionInner>>) {
         *guard = Some(pipeline);
     }
 
-    {
+    let (status_hwnd, auto_grabber) = {
         let mut inner = session.borrow_mut();
         if inner.finished {
             return;
         }
-        inner.set_status_text(&format!("已拼接 {initial_height} 像素"));
         inner.maybe_refresh_preview(true);
-
+        let status_hwnd = inner.status_hwnd;
         if mode == ScrollMode::Manual {
             inner.grabber = Some(grabber);
             unsafe {
@@ -517,9 +520,18 @@ fn handle_settle_timer(session: &Rc<RefCell<ScrollSessionInner>>) {
                     None,
                 );
             }
-            return;
+            (status_hwnd, None)
+        } else {
+            (status_hwnd, Some(grabber))
         }
-    }
+    };
+
+    // Update static label strictly outside RefCell borrow so synchronous WM_CTLCOLORSTATIC succeeds.
+    set_label_text_hwnd(status_hwnd, &format!("已拼接 {initial_height} 像素"));
+
+    let Some(grabber) = auto_grabber else {
+        return;
+    };
 
     // Auto mode: warp cursor to capture center and run the non-blocking worker loop.
     let center_x = selection_px.x + selection_px.width / 2;
@@ -531,6 +543,7 @@ fn handle_settle_timer(session: &Rc<RefCell<ScrollSessionInner>>) {
         run_auto_scroll_worker(
             grabber,
             pipeline_arc,
+            worker_updates,
             stop_flag,
             panel_hwnd_raw,
             selection_px,
@@ -542,6 +555,8 @@ fn handle_settle_timer(session: &Rc<RefCell<ScrollSessionInner>>) {
 
 fn handle_manual_poll_timer(session: &Rc<RefCell<ScrollSessionInner>>) {
     let mut limit_reached = false;
+    let mut status_update: Option<(HWND, String)> = None;
+    let mut warning_update: Option<(HWND, &'static str)> = None;
     {
         let mut inner = session.borrow_mut();
         if inner.finished {
@@ -563,35 +578,45 @@ fn handle_manual_poll_timer(session: &Rc<RefCell<ScrollSessionInner>>) {
             pipeline.process_frame(frame, None)
         };
 
+        let status_hwnd = inner.status_hwnd;
+        let warning_hwnd = inner.warning_hwnd;
         match step {
             StitchStepResult::Appended { total_height, .. } => {
-                inner.set_warning_text(None);
-                inner.set_status_text(&format!("已拼接 {total_height} 像素"));
+                warning_update = Some((warning_hwnd, ""));
+                status_update = Some((status_hwnd, format!("已拼接 {total_height} 像素")));
                 inner.maybe_refresh_preview(false);
             }
             StitchStepResult::Failed => {
-                inner.set_warning_text(Some("滚动太快了，请往回滚一点再慢慢滚"));
+                warning_update = Some((warning_hwnd, "滚动太快了，请往回滚一点再慢慢滚"));
             }
             StitchStepResult::Backward => {
-                inner.set_warning_text(Some("只支持向下滚动"));
+                warning_update = Some((warning_hwnd, "只支持向下滚动"));
             }
             StitchStepResult::LimitReached { total_height } => {
-                inner.set_status_text(&format!("已拼接 {total_height} 像素"));
-                inner.set_warning_text(Some("已达到最大拼接高度"));
+                status_update = Some((status_hwnd, format!("已拼接 {total_height} 像素")));
+                warning_update = Some((warning_hwnd, "已达到最大拼接高度"));
                 limit_reached = true;
             }
             StitchStepResult::Unchanged => {}
         }
     }
 
+    if let Some((h, txt)) = warning_update {
+        set_label_text_hwnd(h, txt);
+    }
+    if let Some((h, txt)) = status_update {
+        set_label_text_hwnd(h, &txt);
+    }
     if limit_reached {
         finish_session(session, false);
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_auto_scroll_worker(
     grabber: RegionGrabber,
     pipeline_arc: Arc<Mutex<Option<StitchPipeline>>>,
+    worker_updates: Arc<Mutex<VecDeque<WorkerUpdate>>>,
     stop_flag: Arc<AtomicBool>,
     panel_hwnd_raw: isize,
     selection_px: RectI,
@@ -607,21 +632,24 @@ fn run_auto_scroll_worker(
     let mut last_preview = Instant::now() - Duration::from_secs(10);
 
     while !stop_flag.load(Ordering::SeqCst) {
-        let total_delta =
-            compute_auto_wheel_delta(selection_px.height, scale, tracker.wheel_sign);
-        send_chunked_scroll(
+        let total_delta = compute_auto_wheel_delta(selection_px.height, scale, tracker.wheel_sign);
+        if !send_chunked_scroll(
             center_x,
             center_y,
             total_delta,
             AUTO_WHEEL_CHUNKS,
             AUTO_WHEEL_CHUNK_DELAY_MS,
             AUTO_WHEEL_POST_DELAY_MS,
-        );
+            &stop_flag,
+        ) {
+            break;
+        }
 
         let Some(frame) = wait_for_stable_frame(&grabber, &stop_flag) else {
             if !stop_flag.load(Ordering::SeqCst) {
                 post_worker_update(
                     panel_hwnd_raw as HWND,
+                    &worker_updates,
                     WorkerUpdate {
                         status: None,
                         warning: None,
@@ -691,11 +719,23 @@ fn run_auto_scroll_worker(
             },
         };
 
-        post_worker_update(panel_hwnd_raw as HWND, update);
+        post_worker_update(panel_hwnd_raw as HWND, &worker_updates, update);
         if auto_finish {
             break;
         }
     }
+}
+
+/// Sleeps up to `duration_ms` in short cancellable slices, returning `false` if `stop_flag` trips.
+fn sleep_cancellable_ms(duration_ms: u64, stop_flag: &AtomicBool) -> bool {
+    let deadline = Instant::now() + Duration::from_millis(duration_ms);
+    while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+        if stop_flag.load(Ordering::SeqCst) {
+            return false;
+        }
+        thread::sleep(remaining.min(Duration::from_millis(10)));
+    }
+    !stop_flag.load(Ordering::SeqCst)
 }
 
 /// Polls until consecutive captured frames settle (`mean_abs_diff < 0.4`) or `STABLE_MAX_POLLS` elapses.
@@ -707,11 +747,7 @@ fn wait_for_stable_frame(grabber: &RegionGrabber, stop_flag: &AtomicBool) -> Opt
     let mut prev_gray = GrayFrame::from_rgba(&prev, DEFAULT_SAMPLE_WIDTH);
 
     for _ in 0..STABLE_MAX_POLLS {
-        if stop_flag.load(Ordering::SeqCst) {
-            return None;
-        }
-        thread::sleep(Duration::from_millis(STABLE_POLL_INTERVAL_MS));
-        if stop_flag.load(Ordering::SeqCst) {
+        if !sleep_cancellable_ms(STABLE_POLL_INTERVAL_MS, stop_flag) {
             return None;
         }
         let Ok(cur) = grabber.capture() else {
@@ -729,14 +765,23 @@ fn wait_for_stable_frame(grabber: &RegionGrabber, stop_flag: &AtomicBool) -> Opt
     Some(prev)
 }
 
-fn post_worker_update(panel_hwnd: HWND, update: WorkerUpdate) {
-    let boxed = Box::new(update);
-    let raw = Box::into_raw(boxed);
-    let ok = unsafe { PostMessageW(panel_hwnd, WM_SCROLL_WORKER_UPDATE, 0, raw as LPARAM) };
-    if ok == 0 {
-        unsafe {
-            drop(Box::from_raw(raw));
+/// Enqueues `update` into the `Arc<Mutex<VecDeque<WorkerUpdate>>>` queue and posts a leak-free
+/// notification (`lparam = 0`). Dropping `panel_hwnd` early can never leak memory.
+fn post_worker_update(
+    panel_hwnd: HWND,
+    queue: &Mutex<VecDeque<WorkerUpdate>>,
+    update: WorkerUpdate,
+) {
+    if let Ok(mut q) = queue.lock() {
+        if update.preview.is_some() {
+            for pending in q.iter_mut() {
+                pending.preview = None;
+            }
         }
+        q.push_back(update);
+    }
+    unsafe {
+        PostMessageW(panel_hwnd, WM_SCROLL_WORKER_UPDATE, 0, 0);
     }
 }
 
@@ -1063,27 +1108,53 @@ unsafe extern "system" fn scroll_panel_wnd_proc(
             0
         }
         WM_SCROLL_WORKER_UPDATE => {
-            let raw = lparam as *mut WorkerUpdate;
-            if !raw.is_null() {
-                let update = Box::from_raw(raw);
+            let queue = Arc::clone(&session.borrow().worker_updates);
+            let drained: Vec<WorkerUpdate> = queue
+                .lock()
+                .map(|mut q| q.drain(..).collect())
+                .unwrap_or_default();
+            if !drained.is_empty() {
+                let mut latest_status: Option<String> = None;
+                let mut latest_warning: Option<Option<String>> = None;
+                let mut latest_preview: Option<RgbaImage> = None;
                 let mut should_finish = false;
-                {
-                    let mut inner = session.borrow_mut();
-                    if !inner.finished {
-                        if let Some(status) = &update.status {
-                            inner.set_status_text(status);
-                        }
-                        if let Some(warn) = &update.warning {
-                            inner.set_warning_text(warn.as_deref());
-                        }
-                        if let Some(img) = &update.preview {
-                            inner.update_preview_image(img);
-                        }
-                        should_finish = update.auto_finish;
+                for update in drained {
+                    if let Some(s) = update.status {
+                        latest_status = Some(s);
+                    }
+                    if let Some(w) = update.warning {
+                        latest_warning = Some(w);
+                    }
+                    if let Some(img) = update.preview {
+                        latest_preview = Some(img);
+                    }
+                    if update.auto_finish {
+                        should_finish = true;
                     }
                 }
-                if should_finish {
-                    finish_session(&session, false);
+
+                let (status_hwnd, warning_hwnd, finished) = {
+                    let mut inner = session.borrow_mut();
+                    if inner.finished {
+                        (ptr::null_mut(), ptr::null_mut(), true)
+                    } else {
+                        if let Some(img) = &latest_preview {
+                            inner.update_preview_image(img);
+                        }
+                        (inner.status_hwnd, inner.warning_hwnd, false)
+                    }
+                };
+
+                if !finished {
+                    if let Some(status) = &latest_status {
+                        set_label_text_hwnd(status_hwnd, status);
+                    }
+                    if let Some(warn) = &latest_warning {
+                        set_label_text_hwnd(warning_hwnd, warn.as_deref().unwrap_or(""));
+                    }
+                    if should_finish {
+                        finish_session(&session, false);
+                    }
                 }
             }
             0

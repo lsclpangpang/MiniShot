@@ -260,6 +260,20 @@ impl Renderer {
     ) {
         render_toolbar_internal(pixmap, layout, model, scale, text, true, true);
     }
+
+    /// Renders the floating toolbar onto `pixmap`, dimming Undo/Redo icons according to live
+    /// canvas history availability (`can_undo`, `can_redo`).
+    pub fn render_toolbar_with_history(
+        pixmap: &mut Pixmap,
+        layout: &ToolbarLayout,
+        model: &ToolbarModel,
+        scale: f32,
+        text: &dyn TextRasterizer,
+        can_undo: bool,
+        can_redo: bool,
+    ) {
+        render_toolbar_internal(pixmap, layout, model, scale, text, can_undo, can_redo);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -359,7 +373,14 @@ fn draw_redaction(
             blend_mode: BlendMode::DestinationIn,
             quality: FilterQuality::Nearest,
         };
-        patch_pm.draw_pixmap(0, 0, mask_pm.as_ref(), &mask_paint, Transform::identity(), None);
+        patch_pm.draw_pixmap(
+            0,
+            0,
+            mask_pm.as_ref(),
+            &mask_paint,
+            Transform::identity(),
+            None,
+        );
     }
 
     let dst_x = (offset_px.x + actual_logical.x * scale).round() as i32;
@@ -634,7 +655,13 @@ fn draw_magnifier(
 
     // 1. Black background behind the 15x15 pixel grid.
     if let Some(path) = rect_path(grid_box) {
-        pixmap.fill_path(&path, &solid_paint(RgbaColor::BLACK), FillRule::Winding, xf, None);
+        pixmap.fill_path(
+            &path,
+            &solid_paint(RgbaColor::BLACK),
+            FillRule::Winding,
+            xf,
+            None,
+        );
     }
 
     // 2. Render each visible source pixel as a crisp zoom x zoom cell.
@@ -694,7 +721,13 @@ fn draw_magnifier(
             width: 1.0,
             ..Stroke::default()
         };
-        pixmap.stroke_path(&center_box, &solid_paint(RgbaColor::WHITE), &stroke, xf, None);
+        pixmap.stroke_path(
+            &center_box,
+            &solid_paint(RgbaColor::WHITE),
+            &stroke,
+            xf,
+            None,
+        );
     }
 
     // 5. Outer 2px white frame around grid box.
@@ -730,7 +763,9 @@ fn draw_magnifier(
         frozen
             .image
             .pixel(center_px as u32, center_py as u32)
-            .map_or((RgbaColor::BLACK, "#000000".to_string()), |c| (c, c.to_hex()))
+            .map_or((RgbaColor::BLACK, "#000000".to_string()), |c| {
+                (c, c.to_hex())
+            })
     } else {
         (RgbaColor::BLACK, "#000000".to_string())
     };
@@ -746,7 +781,13 @@ fn draw_magnifier(
     // Color swatch square + `#RRGGBB  C` on line 2.
     let swatch = RectF::new(x + 6.0, y + side + 22.0, 10.0, 10.0);
     if let Some(path) = rounded_rect_path(swatch, 2.0) {
-        pixmap.fill_path(&path, &solid_paint(sample_color), FillRule::Winding, xf, None);
+        pixmap.fill_path(
+            &path,
+            &solid_paint(sample_color),
+            FillRule::Winding,
+            xf,
+            None,
+        );
         let stroke = Stroke {
             width: 1.0,
             ..Stroke::default()
@@ -892,7 +933,11 @@ fn draw_toolbar_item(
                     );
                 }
             }
-            let fg = if item.active { ACCENT_BRIGHT } else { enabled_fg };
+            let fg = if item.active {
+                ACCENT_BRIGHT
+            } else {
+                enabled_fg
+            };
             draw_tool_icon(pixmap, tool, r, fg, xf);
         }
         ToolbarItemKind::Action(action) => {
@@ -913,7 +958,13 @@ fn draw_toolbar_item(
                         );
                     }
                     let icon_rect = RectF::new(r.x + 4.0, r.y, 22.0, r.height);
-                    draw_action_icon(pixmap, ToolbarAction::LongCapture, icon_rect, ACCENT_BRIGHT, xf);
+                    draw_action_icon(
+                        pixmap,
+                        ToolbarAction::LongCapture,
+                        icon_rect,
+                        ACCENT_BRIGHT,
+                        xf,
+                    );
                     let style = TextStyle::new(12.0, true, ACCENT_BRIGHT, scale);
                     if let Some(glyphs) = text.rasterize(item.label, style) {
                         let dst_x = ((origin.x + r.x + 26.0) * scale).round() as i32;
@@ -990,7 +1041,11 @@ fn draw_toolbar_item(
                     pixmap.stroke_path(&pill, &solid_paint(ACCENT_BRIGHT), &stroke, xf, None);
                 }
             }
-            let fg = if item.active { ACCENT_BRIGHT } else { enabled_fg };
+            let fg = if item.active {
+                ACCENT_BRIGHT
+            } else {
+                enabled_fg
+            };
             // Mini icon on left + label text so mode is unmistakable in both GDI and fallback fonts.
             let mini = RectF::new(r.x + 3.0, r.y + 5.0, 10.0, 12.0);
             match mode {
@@ -1021,9 +1076,8 @@ fn draw_toolbar_item(
             let style = TextStyle::new(10.5, item.active, fg, scale);
             if let Some(glyphs) = text.rasterize(item.label, style) {
                 let dst_x = ((origin.x + r.x + 15.0) * scale).round() as i32;
-                let dst_y =
-                    ((origin.y + r.mid_y()) * scale - glyphs.image.height() as f32 * 0.5).round()
-                        as i32;
+                let dst_y = ((origin.y + r.mid_y()) * scale - glyphs.image.height() as f32 * 0.5)
+                    .round() as i32;
                 blit_rgba_over(pixmap, &glyphs.image, dst_x, dst_y);
             }
         }

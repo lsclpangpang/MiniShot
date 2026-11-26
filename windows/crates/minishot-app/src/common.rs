@@ -310,6 +310,18 @@ pub fn clamp_scroll_offset(pos: i32, content_size: i32, viewport_size: i32) -> i
     pos.clamp(0, max_pos)
 }
 
+/// Computes the editor canvas viewport height below the pinned top toolbar and re-clamps `scroll_y`.
+pub fn compute_editor_viewport_and_scroll(
+    client_h_px: i32,
+    toolbar_bar_h_px: i32,
+    content_h_px: i32,
+    scroll_y_px: i32,
+) -> (i32, i32) {
+    let viewport_h = (client_h_px - toolbar_bar_h_px).max(1);
+    let clamped_y = clamp_scroll_offset(scroll_y_px, content_h_px, viewport_h);
+    (viewport_h, clamped_y)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -352,7 +364,10 @@ mod tests {
     fn crlf_roundtrip_normalization() {
         assert_eq!(lf_to_crlf("a\nb\r\nc\rd"), "a\r\nb\r\nc\r\nd");
         assert_eq!(crlf_to_lf("a\r\nb\rc\nd"), "a\nb\nc\nd");
-        assert_eq!(crlf_to_lf(&lf_to_crlf("第一行\n第二行\n")), "第一行\n第二行\n");
+        assert_eq!(
+            crlf_to_lf(&lf_to_crlf("第一行\n第二行\n")),
+            "第一行\n第二行\n"
+        );
     }
 
     #[test]
@@ -473,5 +488,17 @@ mod tests {
         assert_eq!(clamp_scroll_offset(500, 2000, 800), 500);
         assert_eq!(clamp_scroll_offset(5000, 2000, 800), 1200);
         assert_eq!(clamp_scroll_offset(100, 500, 800), 0);
+
+        // Expanding toolbar Row 2 shrinks viewport_h (increasing max scroll), and collapsing it
+        // grows viewport_h (pulling scroll_y back within the smaller max scroll range).
+        let (vh_row1, y1) = compute_editor_viewport_and_scroll(800, 54, 1500, 1000);
+        assert_eq!(vh_row1, 746);
+        assert_eq!(y1, 754);
+        let (vh_row2, y2) = compute_editor_viewport_and_scroll(800, 84, 1500, 1000);
+        assert_eq!(vh_row2, 716);
+        assert_eq!(y2, 784);
+        let (vh_collapsed, y3) = compute_editor_viewport_and_scroll(800, 54, 1500, y2);
+        assert_eq!(vh_collapsed, 746);
+        assert_eq!(y3, 754);
     }
 }

@@ -162,12 +162,7 @@ impl CanvasState {
     }
 
     /// Returns `true` if state changed and a redraw is needed.
-    pub fn mouse_down(
-        &mut self,
-        p: PointF,
-        click_count: u32,
-        text: &dyn TextRasterizer,
-    ) -> bool {
+    pub fn mouse_down(&mut self, p: PointF, click_count: u32, text: &dyn TextRasterizer) -> bool {
         if self.editing_text.is_some() {
             self.commit_text();
             return true;
@@ -175,7 +170,11 @@ impl CanvasState {
 
         // 1. Check resize handles on the currently selected annotation first (7px hit radius).
         if let Some(sel_id) = self.selected {
-            if let Some(ann) = self.annotations.iter().find(|a| a.id == sel_id && !a.hidden) {
+            if let Some(ann) = self
+                .annotations
+                .iter()
+                .find(|a| a.id == sel_id && !a.hidden)
+            {
                 let handles = ann.handles();
                 if let Some(idx) = handles.iter().position(|h| h.distance_to(p) <= 7.0) {
                     let anchor = match &ann.kind {

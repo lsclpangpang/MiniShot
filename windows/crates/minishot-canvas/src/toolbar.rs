@@ -6,7 +6,9 @@ use crate::model::{AnnotationColor, RedactionMode, SizeLevel, Tool, PALETTE};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolbarVariant {
-    Editor { long_capture: bool },
+    Editor {
+        long_capture: bool,
+    },
     /// Shown during long-screenshot region selection: "开始长截图" and Cancel.
     ScrollStart,
 }

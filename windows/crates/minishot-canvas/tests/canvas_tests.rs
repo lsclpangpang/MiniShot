@@ -113,7 +113,10 @@ fn fallback_text_rasterizer_ascii_multiline_bold_and_cjk() {
 
     // Non-ASCII / CJK fallback renders deterministic hollow boxes.
     let cjk = text
-        .rasterize("开始长截图", TextStyle::new(14.0, false, RgbaColor::WHITE, 2.0))
+        .rasterize(
+            "开始长截图",
+            TextStyle::new(14.0, false, RgbaColor::WHITE, 2.0),
+        )
         .unwrap();
     assert!(cjk.image.width() > 60);
     assert!(rgba_pixels(&cjk.image).any(|px| px[3] > 0));
@@ -139,7 +142,10 @@ fn mosaic_patch_averages_cells_and_aligns_to_image_origin() {
     for y in 0..18 {
         for x in 0..18 {
             let p = patch_a.pixel(x, y).unwrap();
-            assert!((p.r as i32 - 128).abs() <= 1, "unexpected gray at ({x},{y}): {p:?}");
+            assert!(
+                (p.r as i32 - 128).abs() <= 1,
+                "unexpected gray at ({x},{y}): {p:?}"
+            );
             assert_eq!(p.a, 255);
         }
     }
@@ -203,13 +209,22 @@ fn blur_patch_clamps_edges_without_dark_halos_and_smooths_step_edge() {
 
 #[test]
 fn canvas_content_filtered_patch_scales_with_dpi() {
-    let img = checkerboard_image(40, 40, 4, RgbaColor::rgb(20, 20, 20), RgbaColor::rgb(220, 220, 220));
+    let img = checkerboard_image(
+        40,
+        40,
+        4,
+        RgbaColor::rgb(20, 20, 20),
+        RgbaColor::rgb(220, 220, 220),
+    );
     let content = CanvasContent::new(img, 2.0);
     assert_eq!(content.logical_size().width, 20.0);
     assert_eq!(content.logical_size().height, 20.0);
 
     let (patch, logical) = content
-        .filtered_patch(RedactionEffect::Mosaic { block: 6.0 }, RectF::new(2.0, 2.0, 10.0, 10.0))
+        .filtered_patch(
+            RedactionEffect::Mosaic { block: 6.0 },
+            RectF::new(2.0, 2.0, 10.0, 10.0),
+        )
         .unwrap();
     assert_eq!(patch.width(), 20);
     assert_eq!(patch.height(), 20);
@@ -421,9 +436,16 @@ fn render_final_and_canvas_onto_all_10_tools() {
     assert!(count_opaque_pixels_in_rect(&rendered, RectI::new(260, 15, 30, 30), bg) > 100);
     // White counter uses dark text inside its center.
     let white_counter_has_dark = (268..282).any(|x| {
-        (73..87).any(|y| rendered.pixel(x, y).is_some_and(|p| p.r < 80 && p.g < 80 && p.b < 80))
+        (73..87).any(|y| {
+            rendered
+                .pixel(x, y)
+                .is_some_and(|p| p.r < 80 && p.g < 80 && p.b < 80)
+        })
     });
-    assert!(white_counter_has_dark, "white counter should draw contrasting dark numeral");
+    assert!(
+        white_counter_has_dark,
+        "white counter should draw contrasting dark numeral"
+    );
 
     // Redaction regions changed compared to base image.
     assert!(count_diff_pixels(&base, &rendered) > 1000);
@@ -462,8 +484,14 @@ fn shift_constraints_for_rect_ellipse_line_and_arrow() {
             let dx = (c.x - s.x).abs();
             let dy = (c.y - s.y).abs();
             assert!((dx - dy).abs() < 1e-3, "not square: {c:?}");
-            assert_eq!((c.x - s.x).is_sign_negative(), (target.x - s.x).is_sign_negative());
-            assert_eq!((c.y - s.y).is_sign_negative(), (target.y - s.y).is_sign_negative());
+            assert_eq!(
+                (c.x - s.x).is_sign_negative(),
+                (target.x - s.x).is_sign_negative()
+            );
+            assert_eq!(
+                (c.y - s.y).is_sign_negative(),
+                (target.y - s.y).is_sign_negative()
+            );
         }
     }
 
@@ -538,7 +566,10 @@ fn canvas_state_text_editing_double_click_style_and_nudge() {
         AnnotationKind::Text { origin, .. } => origin,
         _ => panic!("expected text"),
     };
-    assert_eq!(after_origin, PointF::new(before_origin.x + 10.0, before_origin.y - 5.0));
+    assert_eq!(
+        after_origin,
+        PointF::new(before_origin.x + 10.0, before_origin.y - 5.0)
+    );
 
     assert!(canvas.delete_selected());
     assert!(canvas.annotations().is_empty());
@@ -791,10 +822,21 @@ fn selection_handle_resize_supports_all_8_handles_and_flip_over() {
 fn overlay_multi_monitor_window_snapping_magnifier_and_shortcuts() {
     let text = FallbackTextRasterizer;
     // Monitor 0: left secondary monitor at negative x, 1x DPI (400x300).
-    let mut m0 = make_monitor(0, RectI::new(-400, 0, 400, 300), 1.0, RgbaColor::rgb(30, 40, 50));
-    m0.image.set_pixel(120, 80, RgbaColor::rgb(0x12, 0xAB, 0xEF));
+    let mut m0 = make_monitor(
+        0,
+        RectI::new(-400, 0, 400, 300),
+        1.0,
+        RgbaColor::rgb(30, 40, 50),
+    );
+    m0.image
+        .set_pixel(120, 80, RgbaColor::rgb(0x12, 0xAB, 0xEF));
     // Monitor 1: primary HiDPI monitor at (0,0), 2x DPI (800x600 physical = 400x300 logical).
-    let m1 = make_monitor(1, RectI::new(0, 0, 800, 600), 2.0, RgbaColor::rgb(200, 210, 220));
+    let m1 = make_monitor(
+        1,
+        RectI::new(0, 0, 800, 600),
+        2.0,
+        RgbaColor::rgb(200, 210, 220),
+    );
 
     // Z-ordered windows: front window overlaps back window; back window spans both monitors.
     let windows = vec![
@@ -833,15 +875,27 @@ fn overlay_multi_monitor_window_snapping_magnifier_and_shortcuts() {
     overlay.mouse_up(1, PointF::new(81.0, 81.0));
     assert_eq!(overlay.phase(), OverlayPhase::Selected);
     assert_eq!(overlay.active_monitor(), Some(1));
-    assert_eq!(overlay.selection(), Some(RectF::new(50.0, 50.0, 150.0, 100.0)));
+    assert_eq!(
+        overlay.selection(),
+        Some(RectF::new(50.0, 50.0, 150.0, 100.0))
+    );
     assert!(overlay.toolbar_layout().is_some());
-    assert_eq!(overlay.cursor_for(1, PointF::new(100.0, 100.0)), OverlayCursor::OpenHand);
+    assert_eq!(
+        overlay.cursor_for(1, PointF::new(100.0, 100.0)),
+        OverlayCursor::OpenHand
+    );
 
     // Arrow nudge in Selected moves selection by 1px and Shift+Arrow by 10px.
     overlay.key_down(OverlayKey::Right, false, false, &text);
-    assert_eq!(overlay.selection(), Some(RectF::new(51.0, 50.0, 150.0, 100.0)));
+    assert_eq!(
+        overlay.selection(),
+        Some(RectF::new(51.0, 50.0, 150.0, 100.0))
+    );
     overlay.key_down(OverlayKey::Down, false, true, &text);
-    assert_eq!(overlay.selection(), Some(RectF::new(51.0, 60.0, 150.0, 100.0)));
+    assert_eq!(
+        overlay.selection(),
+        Some(RectF::new(51.0, 60.0, 150.0, 100.0))
+    );
 
     // Right-click in Selected resets back to Idle.
     overlay.right_click(1, PointF::new(80.0, 80.0));
@@ -852,7 +906,10 @@ fn overlay_multi_monitor_window_snapping_magnifier_and_shortcuts() {
     // Click on monitor 0 where no window exists -> snaps to full monitor 0.
     overlay.mouse_down(0, PointF::new(10.0, 10.0), 1, &text);
     overlay.mouse_up(0, PointF::new(10.0, 10.0));
-    assert_eq!(overlay.selection(), Some(RectF::new(0.0, 0.0, 400.0, 300.0)));
+    assert_eq!(
+        overlay.selection(),
+        Some(RectF::new(0.0, 0.0, 400.0, 300.0))
+    );
 
     // Right-click in Idle cancels.
     overlay.right_click(0, PointF::new(10.0, 10.0)); // Selected -> Idle
@@ -872,7 +929,10 @@ fn overlay_tool_locks_selection_annotates_and_exports_baked_image() {
     overlay.mouse_down(0, PointF::new(50.0, 50.0), 1, &text);
     overlay.mouse_drag(0, PointF::new(250.0, 200.0), false);
     overlay.mouse_up(0, PointF::new(250.0, 200.0));
-    assert_eq!(overlay.selection(), Some(RectF::new(50.0, 50.0, 200.0, 150.0)));
+    assert_eq!(
+        overlay.selection(),
+        Some(RectF::new(50.0, 50.0, 200.0, 150.0))
+    );
 
     // Render Selected overlay frame (including magnifier near edge in Idle earlier + Selected handles & toolbar).
     let mut pm = Pixmap::new(600, 400).unwrap();
@@ -959,7 +1019,12 @@ fn overlay_scroll_mode_validates_minimum_size_and_virtual_coords() {
 #[test]
 fn render_overlay_magnifier_flips_cleanly_at_screen_edges() {
     let text = FallbackTextRasterizer;
-    let m0 = make_monitor(0, RectI::new(0, 0, 300, 220), 1.0, RgbaColor::rgb(80, 120, 160));
+    let m0 = make_monitor(
+        0,
+        RectI::new(0, 0, 300, 220),
+        1.0,
+        RgbaColor::rgb(80, 120, 160),
+    );
     let mut overlay = OverlayState::new(OverlayMode::Normal, vec![m0], Vec::new());
 
     // Position cursor near bottom-right corner so magnifier must flip both left and up.
@@ -979,9 +1044,15 @@ fn render_overlay_magnifier_flips_cleanly_at_screen_edges() {
     // Dimmed background at (10, 10) is darker than original (80, 120, 160), while magnifier border
     // near (150, 30) has bright white pixels.
     let has_bright_loupe_border = (140..280).any(|x| {
-        (20..195).any(|y| out.pixel(x, y).is_some_and(|p| p.r > 200 && p.g > 200 && p.b > 200))
+        (20..195).any(|y| {
+            out.pixel(x, y)
+                .is_some_and(|p| p.r > 200 && p.g > 200 && p.b > 200)
+        })
     });
-    assert!(has_bright_loupe_border, "expected flipped magnifier inside monitor bounds");
+    assert!(
+        has_bright_loupe_border,
+        "expected flipped magnifier inside monitor bounds"
+    );
 }
 
 #[test]
@@ -1104,10 +1175,16 @@ fn overlay_move_clamp_double_click_save_and_locked_undo_redo_delete() {
 
     // Drag selection interior far past bottom-right corner -> clamped inside 500x400 monitor!
     overlay.mouse_down(0, PointF::new(100.0, 100.0), 1, &text);
-    assert_eq!(overlay.cursor_for(0, PointF::new(100.0, 100.0)), OverlayCursor::ClosedHand);
+    assert_eq!(
+        overlay.cursor_for(0, PointF::new(100.0, 100.0)),
+        OverlayCursor::ClosedHand
+    );
     overlay.mouse_drag(0, PointF::new(600.0, 500.0), false);
     overlay.mouse_up(0, PointF::new(600.0, 500.0));
-    assert_eq!(overlay.selection(), Some(RectF::new(400.0, 300.0, 100.0, 100.0)));
+    assert_eq!(
+        overlay.selection(),
+        Some(RectF::new(400.0, 300.0, 100.0, 100.0))
+    );
 
     // Double-clicking selection confirms Done.
     match overlay.mouse_down(0, PointF::new(450.0, 350.0), 2, &text) {
@@ -1168,4 +1245,60 @@ fn overlay_move_clamp_double_click_save_and_locked_undo_redo_delete() {
         }
         other => panic!("expected Image Save on Ctrl+S, got {other:?}"),
     }
+}
+
+#[test]
+fn render_toolbar_with_history_dims_disabled_undo_and_redo() {
+    let text = FallbackTextRasterizer;
+    let model = ToolbarModel::new(ToolbarVariant::Editor {
+        long_capture: false,
+    });
+    let layout = ToolbarLayout::compute(&model);
+    let w = (layout.size.width.ceil() as u32) + 8;
+    let h = (layout.size.height.ceil() as u32) + 8;
+
+    let mut pm_disabled = Pixmap::new(w, h).unwrap();
+    Renderer::render_toolbar_with_history(
+        &mut pm_disabled,
+        &layout,
+        &model,
+        1.0,
+        &text,
+        false,
+        false,
+    );
+
+    let mut pm_enabled = Pixmap::new(w, h).unwrap();
+    Renderer::render_toolbar_with_history(&mut pm_enabled, &layout, &model, 1.0, &text, true, true);
+
+    let undo_item = layout
+        .items
+        .iter()
+        .find(|i| i.kind == ToolbarItemKind::Action(ToolbarAction::Undo))
+        .unwrap();
+    let redo_item = layout
+        .items
+        .iter()
+        .find(|i| i.kind == ToolbarItemKind::Action(ToolbarAction::Redo))
+        .unwrap();
+
+    let sum_luma = |pm: &Pixmap, r: RectF| -> u64 {
+        let mut total = 0u64;
+        for y in (r.min_y().floor() as u32)..(r.max_y().ceil() as u32).min(pm.height()) {
+            for x in (r.min_x().floor() as u32)..(r.max_x().ceil() as u32).min(pm.width()) {
+                let p = pm.pixel(x, y).unwrap();
+                total += p.red() as u64 + p.green() as u64 + p.blue() as u64;
+            }
+        }
+        total
+    };
+
+    assert!(
+        sum_luma(&pm_enabled, undo_item.rect) > sum_luma(&pm_disabled, undo_item.rect),
+        "enabled Undo icon should be brighter than disabled Undo icon"
+    );
+    assert!(
+        sum_luma(&pm_enabled, redo_item.rect) > sum_luma(&pm_disabled, redo_item.rect),
+        "enabled Redo icon should be brighter than disabled Redo icon"
+    );
 }

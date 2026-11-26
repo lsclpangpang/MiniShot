@@ -26,10 +26,10 @@ use windows_sys::Win32::UI::Controls::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-    GetWindowLongPtrW, IsDialogMessageW, KillTimer, PostMessageW, PostQuitMessage,
+    GetWindowLongPtrW, IsDialogMessageW, IsWindow, KillTimer, PostMessageW, PostQuitMessage,
     RegisterClassExW, RegisterWindowMessageW, SetTimer, SetWindowLongPtrW, TranslateMessage,
-    GWLP_USERDATA, MSG, WM_APP, WM_CONTEXTMENU, WM_DESTROY, WM_HOTKEY, WM_LBUTTONUP, WM_RBUTTONUP,
-    WM_TIMER, WNDCLASSEXW, WS_OVERLAPPED,
+    GWLP_USERDATA, MSG, WM_APP, WM_CONTEXTMENU, WM_DESTROY, WM_HOTKEY, WM_LBUTTONUP, WM_NCDESTROY,
+    WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW, WS_OVERLAPPED,
 };
 
 use crate::editor_window::EditorWindowHost;
@@ -48,6 +48,53 @@ const WM_APP_EDITOR_EXPORT: u32 = WM_APP + 4;
 const WM_APP_EDITOR_CLOSED: u32 = WM_APP + 5;
 const WM_APP_SETTINGS_CHANGED: u32 = WM_APP + 6;
 const WM_APP_SUSPEND_HOTKEYS: u32 = WM_APP + 7;
+const WM_APP_SETTINGS_CLOSED: u32 = WM_APP + 8;
+
+struct DeferredError {
+    title: &'static str,
+    message: String,
+}
+
+impl DeferredError {
+    fn new(title: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            title,
+            message: message.into(),
+        }
+    }
+}
+
+fn show_deferred_errors(errors: Vec<DeferredError>) {
+    for err in errors {
+        show_error(ptr::null_mut(), err.title, &err.message);
+    }
+}
+
+struct ExportJob {
+    image: RgbaImage,
+    scale: f32,
+    should_copy: bool,
+    should_save: bool,
+    save_directory: std::path::PathBuf,
+    image_format: minishot_core::ImageFormat,
+}
+
+fn run_export_job(job: &ExportJob) -> Vec<DeferredError> {
+    let mut errors = Vec::new();
+    if job.should_copy {
+        if let Err(err) = copy_image(&job.image, job.scale) {
+            errors.push(DeferredError::new("复制到剪贴板失败", err.to_string()));
+        }
+    }
+    if job.should_save {
+        if let Err(err) =
+            save_to_directory(&job.image, job.scale, &job.save_directory, job.image_format)
+        {
+            errors.push(DeferredError::new("保存截图失败", err.to_string()));
+        }
+    }
+    errors
+}
 
 struct EditorExportPayload {
     image: RgbaImage,
@@ -98,12 +145,13 @@ pub fn run_app() {
         tray_menu_open: false,
     }));
 
-    controller.borrow().register_hotkeys();
-
     let raw_ctrl = Box::into_raw(Box::new(Rc::clone(&controller)));
     unsafe {
         SetWindowLongPtrW(message_hwnd, GWLP_USERDATA, raw_ctrl as isize);
     }
+
+    let startup_errors = controller.borrow().register_hotkeys();
+    show_deferred_errors(startup_errors);
 
     // Standard Win32 message loop with dialog keyboard navigation when Settings is open and idle.
     let mut msg: MSG = unsafe { std::mem::zeroed() };
@@ -119,14 +167,12 @@ pub fn run_app() {
     }
 
     // Clean shutdown: tear down hotkeys, active windows, tray icon, and hidden message window.
+    // `WM_NCDESTROY` frees the `GWLP_USERDATA` controller pointer cleanly without double-free.
     shutdown_controller(&controller);
     unsafe {
-        let ptr = GetWindowLongPtrW(message_hwnd, GWLP_USERDATA) as *mut Rc<RefCell<AppController>>;
-        if !ptr.is_null() {
-            SetWindowLongPtrW(message_hwnd, GWLP_USERDATA, 0);
-            drop(Box::from_raw(ptr));
+        if IsWindow(message_hwnd) != 0 {
+            DestroyWindow(message_hwnd);
         }
-        DestroyWindow(message_hwnd);
     }
 }
 
@@ -154,9 +200,10 @@ impl AppController {
     }
 
     /// Starts a normal or scrolling capture, optionally delaying `delay_ms` so menus close first.
-    pub fn start_capture(&mut self, scroll: bool, delay_ms: u64) {
+    /// Returns any deferred error dialogs so callers show them strictly outside `RefCell` borrows.
+    fn start_capture(&mut self, scroll: bool, delay_ms: u64) -> Vec<DeferredError> {
         if self.is_busy() {
-            return;
+            return Vec::new();
         }
         self.previous_focus = Some(save_foreground());
         if delay_ms > 0 {
@@ -169,12 +216,13 @@ impl AppController {
                     None,
                 );
             }
+            Vec::new()
         } else {
-            self.launch_overlay(scroll);
+            self.launch_overlay(scroll)
         }
     }
 
-    fn launch_overlay(&mut self, scroll: bool) {
+    fn launch_overlay(&mut self, scroll: bool) -> Vec<DeferredError> {
         let mode = if scroll {
             OverlayMode::Scroll
         } else {
@@ -188,20 +236,25 @@ impl AppController {
         match OverlayHost::start(msg_hwnd, mode, on_finish) {
             Ok(host) => {
                 self.overlay = Some(host);
+                Vec::new()
             }
             Err(err) => {
                 self.restore_previous_focus();
-                show_error(ptr::null_mut(), "截图失败", &err.to_string());
+                vec![DeferredError::new("截图失败", err.to_string())]
             }
         }
     }
 
-    fn handle_overlay_finished(&mut self, outcome: OverlayOutcome) {
+    fn handle_overlay_finished(
+        &mut self,
+        outcome: OverlayOutcome,
+    ) -> (Option<ExportJob>, bool, Vec<DeferredError>) {
         let prev_overlay = self.overlay.take();
         match outcome {
             OverlayOutcome::Cancel => {
                 drop(prev_overlay);
                 self.restore_previous_focus();
+                (None, false, Vec::new())
             }
             OverlayOutcome::Image {
                 image,
@@ -209,8 +262,8 @@ impl AppController {
                 action,
             } => {
                 drop(prev_overlay);
-                self.export_image(&image, scale, action);
-                self.restore_previous_focus();
+                let job = self.prepare_export_job(image, scale, action);
+                (Some(job), true, Vec::new())
             }
             OverlayOutcome::Scroll {
                 monitor_index,
@@ -231,15 +284,24 @@ impl AppController {
                 self.restore_previous_focus();
 
                 if let Some(info) = monitor {
-                    self.start_scroll(info, selection_px);
+                    let errors = self.start_scroll(info, selection_px);
+                    (None, false, errors)
                 } else {
-                    show_error(ptr::null_mut(), "长截图失败", "无法确定目标显示器。");
+                    (
+                        None,
+                        false,
+                        vec![DeferredError::new("长截图失败", "无法确定目标显示器。")],
+                    )
                 }
             }
         }
     }
 
-    fn start_scroll(&mut self, monitor: MonitorInfo, selection_px: minishot_core::RectI) {
+    fn start_scroll(
+        &mut self,
+        monitor: MonitorInfo,
+        selection_px: minishot_core::RectI,
+    ) -> Vec<DeferredError> {
         let msg_hwnd = self.message_hwnd;
         let on_finish: Box<dyn FnOnce(Option<ScrollResult>)> = Box::new(move |result| {
             post_boxed(msg_hwnd, WM_APP_SCROLL_DONE, result);
@@ -253,10 +315,9 @@ impl AppController {
         ) {
             Ok(session) => {
                 self.scroll_session = Some(session);
+                Vec::new()
             }
-            Err(err) => {
-                show_error(ptr::null_mut(), "长截图失败", &err.to_string());
-            }
+            Err(err) => vec![DeferredError::new("长截图失败", err.to_string())],
         }
     }
 
@@ -285,40 +346,53 @@ impl AppController {
         }
     }
 
-    pub fn export_image(&self, image: &RgbaImage, scale: f32, action: ExportAction) {
-        if self.settings.should_copy(action) {
-            if let Err(err) = copy_image(image, scale) {
-                show_error(ptr::null_mut(), "复制到剪贴板失败", &err.to_string());
-            }
-        }
-        if self.settings.should_save(action) {
-            if let Err(err) = save_to_directory(
-                image,
-                scale,
-                &self.settings.save_directory,
-                self.settings.image_format,
-            ) {
-                show_error(ptr::null_mut(), "保存截图失败", &err.to_string());
-            }
+    fn prepare_export_job(&self, image: RgbaImage, scale: f32, action: ExportAction) -> ExportJob {
+        ExportJob {
+            image,
+            scale,
+            should_copy: self.settings.should_copy(action),
+            should_save: self.settings.should_save(action),
+            save_directory: self.settings.save_directory.clone(),
+            image_format: self.settings.image_format,
         }
     }
 
-    pub fn register_hotkeys(&self) {
+    fn register_hotkeys(&self) -> Vec<DeferredError> {
         unregister_hotkey(self.message_hwnd, HOTKEY_ID_CAPTURE);
         unregister_hotkey(self.message_hwnd, HOTKEY_ID_SCROLL);
         if self.hotkeys_suspended {
-            return;
+            return Vec::new();
         }
-        let _ = register_hotkey(
+        let mut conflicts = Vec::new();
+        if register_hotkey(
             self.message_hwnd,
             HOTKEY_ID_CAPTURE,
             &self.settings.capture_hotkey,
-        );
-        let _ = register_hotkey(
+        )
+        .is_err()
+        {
+            conflicts.push(format!("截图（{}）", self.settings.capture_hotkey.display));
+        }
+        if register_hotkey(
             self.message_hwnd,
             HOTKEY_ID_SCROLL,
             &self.settings.scroll_hotkey,
-        );
+        )
+        .is_err()
+        {
+            conflicts.push(format!("长截图（{}）", self.settings.scroll_hotkey.display));
+        }
+        if conflicts.is_empty() {
+            Vec::new()
+        } else {
+            vec![DeferredError::new(
+                "快捷键注册冲突",
+                format!(
+                    "以下全局快捷键已被其他程序占用，请在「设置」中修改：\n{}",
+                    conflicts.join("、")
+                ),
+            )]
+        }
     }
 
     pub fn suspend_hotkeys(&self) {
@@ -340,15 +414,18 @@ impl AppController {
             post_boxed(msg_hwnd, WM_APP_SETTINGS_CHANGED, updated);
         });
         let on_suspend: Box<dyn Fn(bool)> = Box::new(move |suspend| unsafe {
-            PostMessageW(
-                msg_hwnd,
-                WM_APP_SUSPEND_HOTKEYS,
-                usize::from(suspend),
-                0,
-            );
+            PostMessageW(msg_hwnd, WM_APP_SUSPEND_HOTKEYS, usize::from(suspend), 0);
         });
-        self.settings_window =
-            SettingsWindowHost::open_or_focus(msg_hwnd, &self.settings, on_change, on_suspend);
+        let on_close: Box<dyn FnOnce()> = Box::new(move || unsafe {
+            PostMessageW(msg_hwnd, WM_APP_SETTINGS_CLOSED, 0, 0);
+        });
+        self.settings_window = SettingsWindowHost::open_or_focus(
+            msg_hwnd,
+            &self.settings,
+            on_change,
+            on_suspend,
+            on_close,
+        );
     }
 
     fn active_settings_dialog_hwnd(&self) -> Option<HWND> {
@@ -492,6 +569,12 @@ unsafe extern "system" fn message_wnd_proc(
         return DefWindowProcW(hwnd, msg, wparam, lparam);
     }
 
+    if msg == WM_NCDESTROY {
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+        drop(Box::from_raw(ctx_ptr));
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+
     let ctrl_rc = Rc::clone(&*ctx_ptr);
 
     // Handle Explorer restart broadcast so the tray icon reappears automatically.
@@ -536,24 +619,23 @@ unsafe extern "system" fn message_wnd_proc(
                         ctrl.tray_menu_open = false;
                     }
                     if let Some(action) = chosen {
-                        match action {
-                            TrayAction::Capture => {
-                                ctrl_rc
-                                    .borrow_mut()
-                                    .start_capture(false, MENU_CAPTURE_DELAY_MS);
-                            }
-                            TrayAction::ScrollCapture => {
-                                ctrl_rc
-                                    .borrow_mut()
-                                    .start_capture(true, MENU_CAPTURE_DELAY_MS);
-                            }
+                        let errors = match action {
+                            TrayAction::Capture => ctrl_rc
+                                .borrow_mut()
+                                .start_capture(false, MENU_CAPTURE_DELAY_MS),
+                            TrayAction::ScrollCapture => ctrl_rc
+                                .borrow_mut()
+                                .start_capture(true, MENU_CAPTURE_DELAY_MS),
                             TrayAction::Settings => {
                                 ctrl_rc.borrow_mut().open_settings();
+                                Vec::new()
                             }
                             TrayAction::Quit => {
                                 PostQuitMessage(0);
+                                Vec::new()
                             }
-                        }
+                        };
+                        show_deferred_errors(errors);
                     }
                 }
             }
@@ -563,10 +645,12 @@ unsafe extern "system" fn message_wnd_proc(
             let id = wparam as i32;
             match id {
                 HOTKEY_ID_CAPTURE => {
-                    ctrl_rc.borrow_mut().start_capture(false, 0);
+                    let errors = ctrl_rc.borrow_mut().start_capture(false, 0);
+                    show_deferred_errors(errors);
                 }
                 HOTKEY_ID_SCROLL => {
-                    ctrl_rc.borrow_mut().start_capture(true, 0);
+                    let errors = ctrl_rc.borrow_mut().start_capture(true, 0);
+                    show_deferred_errors(errors);
                 }
                 HOTKEY_ID_SCROLL_ESC => {
                     // Stop scrolling and open the editor with stitched content (matching macOS
@@ -585,14 +669,23 @@ unsafe extern "system" fn message_wnd_proc(
                 KillTimer(hwnd, TIMER_DELAYED_CAPTURE);
                 let scroll = ctrl_rc.borrow_mut().pending_capture_scroll.take();
                 if let Some(is_scroll) = scroll {
-                    ctrl_rc.borrow_mut().launch_overlay(is_scroll);
+                    let errors = ctrl_rc.borrow_mut().launch_overlay(is_scroll);
+                    show_deferred_errors(errors);
                 }
             }
             0
         }
         WM_APP_OVERLAY_DONE => {
             if let Some(outcome) = take_boxed::<OverlayOutcome>(lparam) {
-                ctrl_rc.borrow_mut().handle_overlay_finished(*outcome);
+                let (export_job, restore_focus, mut errors) =
+                    ctrl_rc.borrow_mut().handle_overlay_finished(*outcome);
+                if let Some(job) = export_job {
+                    errors.extend(run_export_job(&job));
+                }
+                show_deferred_errors(errors);
+                if restore_focus {
+                    ctrl_rc.borrow_mut().restore_previous_focus();
+                }
             }
             0
         }
@@ -604,9 +697,13 @@ unsafe extern "system" fn message_wnd_proc(
         }
         WM_APP_EDITOR_EXPORT => {
             if let Some(payload) = take_boxed::<EditorExportPayload>(lparam) {
-                ctrl_rc
-                    .borrow()
-                    .export_image(&payload.image, payload.scale, payload.action);
+                let job = ctrl_rc.borrow().prepare_export_job(
+                    payload.image,
+                    payload.scale,
+                    payload.action,
+                );
+                let errors = run_export_job(&job);
+                show_deferred_errors(errors);
             }
             0
         }
@@ -620,22 +717,39 @@ unsafe extern "system" fn message_wnd_proc(
         }
         WM_APP_SETTINGS_CHANGED => {
             if let Some(updated) = take_boxed::<Settings>(lparam) {
-                let mut ctrl = ctrl_rc.borrow_mut();
-                ctrl.settings = *updated;
-                let _ = ctrl.settings.save();
-                ctrl.register_hotkeys();
+                let errors = {
+                    let mut ctrl = ctrl_rc.borrow_mut();
+                    let hotkeys_changed = ctrl.settings.capture_hotkey != updated.capture_hotkey
+                        || ctrl.settings.scroll_hotkey != updated.scroll_hotkey;
+                    ctrl.settings = *updated;
+                    let _ = ctrl.settings.save();
+                    if hotkeys_changed {
+                        ctrl.register_hotkeys()
+                    } else {
+                        Vec::new()
+                    }
+                };
+                show_deferred_errors(errors);
             }
             0
         }
         WM_APP_SUSPEND_HOTKEYS => {
             let suspend = wparam != 0;
-            let mut ctrl = ctrl_rc.borrow_mut();
-            ctrl.hotkeys_suspended = suspend;
-            if suspend {
-                ctrl.suspend_hotkeys();
-            } else {
-                ctrl.register_hotkeys();
-            }
+            let errors = {
+                let mut ctrl = ctrl_rc.borrow_mut();
+                ctrl.hotkeys_suspended = suspend;
+                if suspend {
+                    ctrl.suspend_hotkeys();
+                    Vec::new()
+                } else {
+                    ctrl.register_hotkeys()
+                }
+            };
+            show_deferred_errors(errors);
+            0
+        }
+        WM_APP_SETTINGS_CLOSED => {
+            ctrl_rc.borrow_mut().settings_window = None;
             0
         }
         WM_DESTROY => {

@@ -115,7 +115,10 @@ mod tests {
 
     #[test]
     fn modifiers_to_win32_flags_maps_all_bits_and_norepeat() {
-        assert_eq!(modifiers_to_win32_flags(Modifiers::NONE), WIN32_MOD_NOREPEAT);
+        assert_eq!(
+            modifiers_to_win32_flags(Modifiers::NONE),
+            WIN32_MOD_NOREPEAT
+        );
         assert_eq!(
             modifiers_to_win32_flags(Modifiers::CTRL.union(Modifiers::SHIFT)),
             WIN32_MOD_CONTROL | WIN32_MOD_SHIFT | WIN32_MOD_NOREPEAT
@@ -170,7 +173,7 @@ mod tests {
         img.set_pixel(0, 0, RgbaColor::rgb(255, 0, 0)); // red
         img.set_pixel(1, 0, RgbaColor::rgb(0, 255, 0)); // green
         img.set_pixel(2, 0, RgbaColor::rgb(0, 0, 255)); // blue
-        // Bottom row (y = 1): test alpha compositing over white (50% black -> ~128 gray)
+                                                        // Bottom row (y = 1): test alpha compositing over white (50% black -> ~128 gray)
         img.set_pixel(0, 1, RgbaColor::rgba(0, 0, 0, 0)); // transparent -> white
         img.set_pixel(1, 1, RgbaColor::rgba(0, 0, 0, 128)); // half black over white -> 127
         img.set_pixel(2, 1, RgbaColor::rgb(10, 20, 30));
@@ -224,7 +227,10 @@ mod tests {
         // Semi-transparent requested color scales alpha proportionally.
         let half = RgbaColor::rgba(0, 122, 255, 128);
         let out_half = tint_white_on_black_bgra_to_rgba(3, 1, &bgra, half).unwrap();
-        assert_eq!(out_half.pixel(2, 0), Some(RgbaColor::rgba(0, 122, 255, 128)));
+        assert_eq!(
+            out_half.pixel(2, 0),
+            Some(RgbaColor::rgba(0, 122, 255, 128))
+        );
         assert_eq!(out_half.pixel(1, 0), Some(RgbaColor::rgba(0, 122, 255, 64)));
     }
 
@@ -267,5 +273,89 @@ mod tests {
         assert!(!is_snap_worthy_window_rect(RectI::new(0, 0, 20, 20)));
         assert!(!is_snap_worthy_window_rect(RectI::new(0, 0, 20, 100)));
         assert!(is_snap_worthy_window_rect(RectI::new(0, 0, 21, 21)));
+    }
+
+    #[test]
+    fn chunked_scroll_respects_stop_flag_before_and_during_scroll() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use crate::util::{run_chunked_scroll_with, sleep_cancellable};
+
+        // 1. Pre-set stop_flag prevents cursor move and all wheel events.
+        let preset_stop = AtomicBool::new(true);
+        let mut moves = Vec::new();
+        let mut wheels = Vec::new();
+        let completed = run_chunked_scroll_with(
+            100,
+            200,
+            -720,
+            6,
+            12,
+            120,
+            &preset_stop,
+            |x, y| moves.push((x, y)),
+            |d| wheels.push(d),
+            |_, _| panic!("should not sleep when pre-stopped"),
+        );
+        assert!(!completed);
+        assert!(moves.is_empty());
+        assert!(wheels.is_empty());
+
+        // 2. Flipping stop_flag after 2 chunks aborts remaining chunks and skips post-delay.
+        let mid_stop = AtomicBool::new(false);
+        let mut mid_moves = Vec::new();
+        let mut mid_wheels = Vec::new();
+        let mut sleeps = Vec::new();
+        let completed = run_chunked_scroll_with(
+            300,
+            400,
+            -720,
+            6,
+            12,
+            120,
+            &mid_stop,
+            |x, y| mid_moves.push((x, y)),
+            |d| {
+                mid_wheels.push(d);
+                if mid_wheels.len() == 2 {
+                    mid_stop.store(true, Ordering::SeqCst);
+                }
+            },
+            |ms, flag| {
+                sleeps.push(ms);
+                !flag.load(Ordering::SeqCst)
+            },
+        );
+        assert!(!completed);
+        assert_eq!(mid_moves, vec![(300, 400)]);
+        assert_eq!(mid_wheels, vec![-120, -120]);
+        assert_eq!(sleeps, vec![12, 12]);
+
+        // 3. Uncancelled scroll emits all chunks and post-delay.
+        let run_stop = AtomicBool::new(false);
+        let mut all_wheels = Vec::new();
+        let mut all_sleeps = Vec::new();
+        let completed = run_chunked_scroll_with(
+            10,
+            20,
+            -360,
+            3,
+            12,
+            120,
+            &run_stop,
+            |_, _| {},
+            |d| all_wheels.push(d),
+            |ms, _| {
+                all_sleeps.push(ms);
+                true
+            },
+        );
+        assert!(completed);
+        assert_eq!(all_wheels, vec![-120, -120, -120]);
+        assert_eq!(all_sleeps, vec![12, 12, 12, 120]);
+
+        // 4. sleep_cancellable returns false immediately when already stopped.
+        assert!(!sleep_cancellable(5000, &preset_stop));
+        assert!(sleep_cancellable(0, &run_stop));
     }
 }

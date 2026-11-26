@@ -464,9 +464,9 @@ impl Annotation {
                         let dy = p.y - cy;
                         let outer_x = rx + tol;
                         let outer_y = ry + tol;
-                        let in_outer =
-                            (dx / outer_x) * (dx / outer_x) + (dy / outer_y) * (dy / outer_y)
-                                <= 1.0;
+                        let in_outer = (dx / outer_x) * (dx / outer_x)
+                            + (dy / outer_y) * (dy / outer_y)
+                            <= 1.0;
                         if !in_outer {
                             return false;
                         }
@@ -506,7 +506,9 @@ impl Annotation {
                     match pts.len() {
                         0 => false,
                         1 => p.distance_to(pts[0]) <= tol,
-                        _ => pts.windows(2).any(|w| dist_to_segment(p, w[0], w[1]) <= tol),
+                        _ => pts
+                            .windows(2)
+                            .any(|w| dist_to_segment(p, w[0], w[1]) <= tol),
                     }
                 } else {
                     RectF::from_points(*start, *end).contains(p)
