@@ -1,16 +1,46 @@
 //! Synthetic mouse positioning and vertical wheel events for auto-scrolling capture.
 
+use std::mem::size_of;
+use std::time::Duration;
+
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_WHEEL, MOUSEINPUT,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::SetCursorPos;
+
+use crate::util::split_scroll_deltas;
+
 /// Moves the system cursor to virtual-desktop physical pixel `(x, y)`.
 pub fn move_cursor_px(x: i32, y: i32) {
-    let _ = (x, y);
-    todo!("Stage 2 minishot-win-platform: implement move_cursor_px")
+    // SAFETY: `SetCursorPos` safely clamps out-of-range coordinates to the virtual screen.
+    unsafe {
+        let _ = SetCursorPos(x, y);
+    }
 }
 
 /// Sends a single vertical mouse wheel event (`delta` in Win32 wheel units; negative scrolls down,
 /// `120` = one `WHEEL_DELTA` detent).
 pub fn send_vertical_wheel(delta: i32) {
-    let _ = delta;
-    todo!("Stage 2 minishot-win-platform: implement send_vertical_wheel")
+    if delta == 0 {
+        return;
+    }
+    let input = INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dx: 0,
+                dy: 0,
+                mouseData: delta as u32,
+                dwFlags: MOUSEEVENTF_WHEEL,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    };
+    // SAFETY: `input` is a valid initialized `INPUT` struct of size `size_of::<INPUT>()`.
+    unsafe {
+        let _ = SendInput(1, &input, size_of::<INPUT>() as i32);
+    }
 }
 
 /// Sends a chunked vertical wheel scroll (matching macOS `ScrollSession.scroll(by:at:)`).
@@ -22,13 +52,17 @@ pub fn send_chunked_scroll(
     chunk_delay_ms: u64,
     post_delay_ms: u64,
 ) {
-    let _ = (
-        cursor_x,
-        cursor_y,
-        total_delta,
-        chunks,
-        chunk_delay_ms,
-        post_delay_ms,
-    );
-    todo!("Stage 2 minishot-win-platform: implement send_chunked_scroll")
+    move_cursor_px(cursor_x, cursor_y);
+
+    let deltas = split_scroll_deltas(total_delta, chunks);
+    for delta in deltas {
+        send_vertical_wheel(delta);
+        if chunk_delay_ms > 0 {
+            std::thread::sleep(Duration::from_millis(chunk_delay_ms));
+        }
+    }
+
+    if post_delay_ms > 0 {
+        std::thread::sleep(Duration::from_millis(post_delay_ms));
+    }
 }
