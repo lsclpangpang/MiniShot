@@ -202,10 +202,11 @@ impl CanvasState {
         }
 
         // 2. Hit-test existing annotations from topmost visual layer downward.
+        let scale = self.content.scale();
         let hit_id = Renderer::ordered(&self.annotations)
             .into_iter()
             .rev()
-            .find(|a| !a.hidden && a.hit_test(p, text))
+            .find(|a| !a.hidden && a.hit_test_at_scale(p, text, scale))
             .map(|a| a.id);
 
         if let Some(id) = hit_id {
@@ -244,7 +245,12 @@ impl CanvasState {
 
         if tool == Tool::Text {
             let font_size = TEXT_SIZES[self.size.index()];
-            let line_h = text.default_line_height(font_size);
+            let scale = self.content.scale();
+            let style = TextStyle::new(font_size, true, self.color, scale);
+            let line_h = text
+                .measure(" ", style)
+                .line_height
+                .max(text.default_line_height(font_size));
             let origin = PointF::new(p.x, p.y - line_h * 0.5);
             self.text_snapshot = Some(self.snapshot());
             self.editing_text = Some(TextEditState {
@@ -499,9 +505,10 @@ impl CanvasState {
     pub fn editing_text_rect(&self, text: &dyn TextRasterizer) -> Option<RectF> {
         let edit = self.editing_text.as_ref()?;
         let font_size = TEXT_SIZES[edit.size.index()];
-        let style = TextStyle::new(font_size, true, edit.color, 1.0);
+        let scale = self.content.scale();
+        let style = TextStyle::new(font_size, true, edit.color, scale);
         let metrics = text.measure(&edit.text, style);
-        let line_h = text.default_line_height(font_size);
+        let line_h = metrics.line_height.max(text.default_line_height(font_size));
         let w = (metrics.width + 12.0).max(40.0);
         let h = metrics.height.max(line_h);
         Some(RectF::new(edit.origin.x, edit.origin.y, w, h))

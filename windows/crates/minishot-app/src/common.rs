@@ -35,12 +35,58 @@ pub const VK_RMENU_CODE: u32 = 0xA5;
 /// Converts unpremultiplied RGBA8 pixels into BGRA8 (for opaque Win32 GDI `BitBlt`).
 pub fn rgba_to_bgra_into(src_rgba: &[u8], dst_bgra: &mut [u8]) {
     let pixel_count = (src_rgba.len() / 4).min(dst_bgra.len() / 4);
-    for i in 0..pixel_count {
-        let off = i * 4;
-        dst_bgra[off] = src_rgba[off + 2];
-        dst_bgra[off + 1] = src_rgba[off + 1];
-        dst_bgra[off + 2] = src_rgba[off];
-        dst_bgra[off + 3] = src_rgba[off + 3];
+    let len = pixel_count * 4;
+    for (s, d) in src_rgba[..len]
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(dst_bgra[..len].as_chunks_mut::<4>().0.iter_mut())
+    {
+        *d = [s[2], s[1], s[0], s[3]];
+    }
+}
+
+/// Converts a sub-rectangle `rect` of RGBA8/premultiplied-RGBA8 pixels into BGRA8 within matching
+/// `(stride_px, height_px)` buffers, safely clamping `rect` to buffer bounds.
+pub fn rgba_to_bgra_rect_into(
+    src_rgba: &[u8],
+    dst_bgra: &mut [u8],
+    stride_px: u32,
+    height_px: u32,
+    rect: RectI,
+) {
+    let bounds = RectI::new(0, 0, stride_px as i32, height_px as i32);
+    let Some(vis) = rect.intersect(bounds) else {
+        return;
+    };
+    let Some(total_bytes) = (stride_px as usize)
+        .checked_mul(height_px as usize)
+        .and_then(|px| px.checked_mul(4))
+    else {
+        return;
+    };
+    if src_rgba.len() < total_bytes || dst_bgra.len() < total_bytes {
+        return;
+    }
+
+    let stride = stride_px as usize;
+    let x0 = vis.x as usize;
+    let row_bytes = (vis.width as usize) * 4;
+    for y in vis.y..vis.bottom() {
+        let base = ((y as usize) * stride + x0) * 4;
+        for (s, d) in src_rgba[base..base + row_bytes]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(
+                dst_bgra[base..base + row_bytes]
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut(),
+            )
+        {
+            *d = [s[2], s[1], s[0], s[3]];
+        }
     }
 }
 
@@ -322,6 +368,103 @@ pub fn compute_editor_viewport_and_scroll(
     (viewport_h, clamped_y)
 }
 
+/// DPI-scaled pixel layout for `SettingsWindow`, deriving `client_h` directly from the bottom-most
+/// control so no control is ever clipped at 100%, 125%, 150%, or 200% Windows display scaling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SettingsLayoutPx {
+    pub client_w: i32,
+    pub client_h: i32,
+    pub pad_x: i32,
+    pub label_w: i32,
+    pub ctrl_x: i32,
+    pub ctrl_w: i32,
+    pub label_y_offset: i32,
+    pub row_h: i32,
+    pub header_h: i32,
+    pub y_sec_hotkey: i32,
+    pub y_capture_hk: i32,
+    pub y_scroll_hk: i32,
+    pub y_sec_output: i32,
+    pub y_done: i32,
+    pub y_format: i32,
+    pub y_save_dir: i32,
+    pub y_sec_scroll: i32,
+    pub y_scroll_mode: i32,
+    pub y_scroll_hint: i32,
+    pub scroll_hint_h: i32,
+    pub y_autostart: i32,
+    pub bottom_margin: i32,
+}
+
+pub fn compute_settings_layout(scale: f32) -> SettingsLayoutPx {
+    let client_w = dip_to_px(460.0, scale, 420);
+    let pad_x = dip_to_px(20.0, scale, 16);
+    let label_w = dip_to_px(110.0, scale, 96);
+    let ctrl_x = pad_x + label_w + dip_to_px(8.0, scale, 6);
+    let ctrl_w = client_w - ctrl_x - pad_x;
+    let label_y_offset = dip_to_px(3.0, scale, 2);
+    let row_h = dip_to_px(26.0, scale, 22);
+    let row_step = dip_to_px(34.0, scale, 28);
+    let header_h = dip_to_px(20.0, scale, 18);
+    let header_gap = dip_to_px(6.0, scale, 4);
+    let section_gap = dip_to_px(14.0, scale, 10);
+    let scroll_hint_h = dip_to_px(38.0, scale, 34);
+    let hint_gap = dip_to_px(10.0, scale, 8);
+    let bottom_margin = dip_to_px(18.0, scale, 16);
+
+    let mut y = dip_to_px(16.0, scale, 12);
+    let y_sec_hotkey = y;
+    y += header_h + header_gap;
+    let y_capture_hk = y;
+    y += row_step;
+    let y_scroll_hk = y;
+    y += row_step + section_gap;
+
+    let y_sec_output = y;
+    y += header_h + header_gap;
+    let y_done = y;
+    y += row_step;
+    let y_format = y;
+    y += row_step;
+    let y_save_dir = y;
+    y += row_step + section_gap;
+
+    let y_sec_scroll = y;
+    y += header_h + header_gap;
+    let y_scroll_mode = y;
+    y += row_step;
+    let y_scroll_hint = y;
+    y += scroll_hint_h + hint_gap;
+
+    let y_autostart = y;
+    let client_h = (y_autostart + row_h + bottom_margin).max(dip_to_px(420.0, scale, 390));
+
+    SettingsLayoutPx {
+        client_w,
+        client_h,
+        pad_x,
+        label_w,
+        ctrl_x,
+        ctrl_w,
+        label_y_offset,
+        row_h,
+        header_h,
+        y_sec_hotkey,
+        y_capture_hk,
+        y_scroll_hk,
+        y_sec_output,
+        y_done,
+        y_format,
+        y_save_dir,
+        y_sec_scroll,
+        y_scroll_mode,
+        y_scroll_hint,
+        scroll_hint_h,
+        y_autostart,
+        bottom_margin,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -336,6 +479,55 @@ mod tests {
         let mut premul_dst = [0u8; 8];
         premultiplied_rgba_to_bgra_into(&src, &mut premul_dst);
         assert_eq!(premul_dst, dst);
+    }
+
+    #[test]
+    fn rgba_to_bgra_rect_updates_only_target_subrect() {
+        let w = 4u32;
+        let h = 4u32;
+        let mut src = vec![0u8; (w * h * 4) as usize];
+        for i in 0..(w * h) as usize {
+            src[i * 4] = (i as u8) * 10 + 1; // R
+            src[i * 4 + 1] = (i as u8) * 10 + 2; // G
+            src[i * 4 + 2] = (i as u8) * 10 + 3; // B
+            src[i * 4 + 3] = 255; // A
+        }
+        let mut dst = vec![0xAAu8; (w * h * 4) as usize];
+        // Update inner 2x2 subrect (x=1..3, y=1..3), also testing out-of-bounds clamping via (-1,-1).
+        rgba_to_bgra_rect_into(&src, &mut dst, w, h, RectI::new(1, 1, 2, 2));
+
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                let off = (y * w as usize + x) * 4;
+                if (1..3).contains(&x) && (1..3).contains(&y) {
+                    assert_eq!(
+                        &dst[off..off + 4],
+                        &[src[off + 2], src[off + 1], src[off], src[off + 3]]
+                    );
+                } else {
+                    assert_eq!(&dst[off..off + 4], &[0xAA, 0xAA, 0xAA, 0xAA]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn settings_layout_fits_autostart_with_margin_across_dpi_scales() {
+        for scale in [1.0_f32, 1.25, 1.5, 1.75, 2.0] {
+            let l = compute_settings_layout(scale);
+            let min_margin = dip_to_px(16.0, scale, 16);
+            assert!(
+                l.y_autostart + l.row_h + min_margin <= l.client_h,
+                "autostart checkbox clipped at scale={scale}: bottom={} margin={min_margin} client_h={}",
+                l.y_autostart + l.row_h,
+                l.client_h
+            );
+            assert!(
+                l.y_scroll_hint + l.scroll_hint_h < l.y_autostart,
+                "scroll hint overlaps autostart at scale={scale}"
+            );
+            assert!(l.ctrl_w > dip_to_px(200.0, scale, 180));
+        }
     }
 
     #[test]

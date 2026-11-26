@@ -496,6 +496,12 @@ fn init_common_controls() {
     }
 }
 
+/// Creates the hidden top-level controller window (`WS_OVERLAPPED`, `hWndParent = NULL`, never shown).
+///
+/// Invariant: this window MUST remain a hidden top-level window (NEVER `HWND_MESSAGE`), because
+/// `OverlayHost` passes it as the owner HWND for fullscreen `WS_POPUP` overlay windows so Windows
+/// hides them from the taskbar without `WS_EX_TOOLWINDOW` (which would let `Shell_TrayWnd` occlude
+/// the bottom edge of the fullscreen overlay).
 fn create_message_window() -> Option<HWND> {
     let cls = to_wide_null(MSG_WINDOW_CLASS);
     let title = to_wide_null("MiniShot");

@@ -339,8 +339,18 @@ impl Annotation {
         }
     }
 
-    /// Logical bounding box in canvas DIP coordinates.
+    /// Logical bounding box in canvas DIP coordinates (measured at display scale `1.0`).
     pub fn bounds(&self, text_rasterizer: &dyn TextRasterizer) -> RectF {
+        self.bounds_at_scale(text_rasterizer, 1.0)
+    }
+
+    /// Logical bounding box in canvas DIP coordinates measured at display scale `scale`.
+    pub fn bounds_at_scale(&self, text_rasterizer: &dyn TextRasterizer, scale: f32) -> RectF {
+        let safe_scale = if scale.is_finite() && scale > 0.0 {
+            scale
+        } else {
+            1.0
+        };
         match &self.kind {
             AnnotationKind::Shape { start, end, .. } => {
                 let lw = self.line_width();
@@ -355,7 +365,7 @@ impl Annotation {
             }
             AnnotationKind::Text { origin, text } => {
                 let sample = if text.is_empty() { " " } else { text.as_str() };
-                let style = TextStyle::new(self.font_size(), true, self.color, 1.0);
+                let style = TextStyle::new(self.font_size(), true, self.color, safe_scale);
                 let metrics = text_rasterizer.measure(sample, style);
                 let w = metrics.width.ceil().max(1.0);
                 let h = metrics.height.max(metrics.line_height).ceil().max(1.0);
@@ -426,6 +436,15 @@ impl Annotation {
     }
 
     pub fn hit_test(&self, p: PointF, text_rasterizer: &dyn TextRasterizer) -> bool {
+        self.hit_test_at_scale(p, text_rasterizer, 1.0)
+    }
+
+    pub fn hit_test_at_scale(
+        &self,
+        p: PointF,
+        text_rasterizer: &dyn TextRasterizer,
+        scale: f32,
+    ) -> bool {
         match &self.kind {
             AnnotationKind::Shape { kind, start, end } => {
                 let tol = (self.line_width() + 10.0) * 0.5;
@@ -494,7 +513,7 @@ impl Annotation {
                 let tol = (self.line_width() + 8.0) * 0.5;
                 hit_test_quad_stroke(points, p, tol)
             }
-            AnnotationKind::Text { .. } => self.bounds(text_rasterizer).contains(p),
+            AnnotationKind::Text { .. } => self.bounds_at_scale(text_rasterizer, scale).contains(p),
             AnnotationKind::Counter { center, .. } => {
                 p.distance_to(*center) <= self.counter_radius() + 3.0
             }
@@ -603,11 +622,27 @@ impl Annotation {
     }
 }
 
-/// Base screenshot image for a canvas, plus redaction patch generation.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct PatchCacheKey {
+    kind: u8,
+    param_bits: u32,
+    rect_px: (i32, i32, i32, i32),
+}
+
+const MAX_REDACTION_PATCH_CACHE: usize = 64;
+
+/// Base screenshot image for a canvas, plus cached redaction patch generation.
+#[derive(Debug)]
 pub struct CanvasContent {
     image: RgbaImage,
     scale: f32,
+    patch_cache: std::cell::RefCell<std::collections::HashMap<PatchCacheKey, (RgbaImage, RectF)>>,
+}
+
+impl Clone for CanvasContent {
+    fn clone(&self) -> Self {
+        Self::new(self.image.clone(), self.scale)
+    }
 }
 
 impl CanvasContent {
@@ -615,6 +650,7 @@ impl CanvasContent {
         Self {
             image,
             scale: if scale > 0.0 { scale } else { 1.0 },
+            patch_cache: std::cell::RefCell::new(std::collections::HashMap::new()),
         }
     }
 
@@ -634,6 +670,7 @@ impl CanvasContent {
     }
 
     /// Applies a mosaic or blur effect covering `logical_rect`, returning `(patch_image, actual_logical_rect)`.
+    /// Results are cached by `(effect, clamped_pixel_rect)` so dragging/scrolling avoids redundant filtering.
     pub fn filtered_patch(
         &self,
         effect: RedactionEffect,
@@ -652,6 +689,25 @@ impl CanvasContent {
         let img_bounds = RectI::new(0, 0, self.image.width() as i32, self.image.height() as i32);
         let clamped = px_f.integral().intersect(img_bounds)?;
 
+        let key = match effect {
+            RedactionEffect::Mosaic { block } => PatchCacheKey {
+                kind: 0,
+                param_bits: (block * self.scale).to_bits(),
+                rect_px: (clamped.x, clamped.y, clamped.width, clamped.height),
+            },
+            RedactionEffect::Blur { radius } => PatchCacheKey {
+                kind: 1,
+                param_bits: (radius * self.scale).to_bits(),
+                rect_px: (clamped.x, clamped.y, clamped.width, clamped.height),
+            },
+        };
+
+        if let Ok(cache) = self.patch_cache.try_borrow() {
+            if let Some(hit) = cache.get(&key) {
+                return Some(hit.clone());
+            }
+        }
+
         let patch = match effect {
             RedactionEffect::Mosaic { block } => {
                 apply_mosaic_patch(&self.image, clamped, block * self.scale)?
@@ -667,6 +723,13 @@ impl CanvasContent {
             clamped.width as f32 / self.scale,
             clamped.height as f32 / self.scale,
         );
-        Some((patch, actual_logical))
+        let entry = (patch, actual_logical);
+        if let Ok(mut cache) = self.patch_cache.try_borrow_mut() {
+            if cache.len() >= MAX_REDACTION_PATCH_CACHE {
+                cache.clear();
+            }
+            cache.insert(key, entry.clone());
+        }
+        Some(entry)
     }
 }

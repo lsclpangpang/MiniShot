@@ -125,6 +125,20 @@ impl RectI {
         }
     }
 
+    pub fn union(self, other: Self) -> Self {
+        if self.is_empty() {
+            return other;
+        }
+        if other.is_empty() {
+            return self;
+        }
+        let left = self.x.min(other.x);
+        let top = self.y.min(other.y);
+        let right = self.right().max(other.right());
+        let bottom = self.bottom().max(other.bottom());
+        Self::from_ltrb(left, top, right, bottom)
+    }
+
     pub const fn offset(self, dx: i32, dy: i32) -> Self {
         Self {
             x: self.x + dx,

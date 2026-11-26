@@ -103,6 +103,21 @@ impl MonitorInfo {
         let sz = self.logical_size();
         RectF::new(0.0, 0.0, sz.width, sz.height)
     }
+
+    /// Monitor work area (excluding taskbar) in monitor-local logical DIP coordinates.
+    pub fn logical_work_area(&self) -> RectF {
+        let s = if self.scale > 0.0 { self.scale } else { 1.0 };
+        if let Some(wa) = self.work_area_px.intersect(self.bounds_px) {
+            RectF::new(
+                (wa.x - self.bounds_px.x) as f32 / s,
+                (wa.y - self.bounds_px.y) as f32 / s,
+                wa.width as f32 / s,
+                wa.height as f32 / s,
+            )
+        } else {
+            self.logical_bounds()
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -366,13 +381,19 @@ impl OverlayState {
             return OverlayCommand::None;
         }
         self.mouse = Some((monitor_index, local_pt));
-        self.update_magnifier();
         if matches!(self.phase, OverlayPhase::Idle) {
+            self.update_magnifier();
             self.hover = self
                 .window_rect_at(monitor_index, local_pt)
                 .map(|r| (monitor_index, r));
+            OverlayCommand::Redraw
+        } else if self.shows_magnifier() {
+            self.update_magnifier();
+            OverlayCommand::Redraw
+        } else {
+            // In Selected or Locked (non-dragging), nothing visual depends on cursor position.
+            OverlayCommand::None
         }
-        OverlayCommand::Redraw
     }
 
     pub fn mouse_down(
@@ -501,6 +522,12 @@ impl OverlayState {
             local_pt.y.clamp(b.min_y(), b.max_y()),
         );
 
+        let prev_sel = self.selection;
+        let prev_mag = self
+            .magnifier
+            .as_ref()
+            .map(|m| (m.pixel_x, m.pixel_y, m.color));
+
         match self.phase {
             OverlayPhase::Creating { start } => {
                 self.selection = Some(RectF::from_points(start, p).rounded());
@@ -522,7 +549,16 @@ impl OverlayState {
         }
 
         self.mouse = Some((monitor_index, p));
-        self.update_magnifier();
+        if self.shows_magnifier() {
+            self.update_magnifier();
+        }
+        let next_mag = self
+            .magnifier
+            .as_ref()
+            .map(|m| (m.pixel_x, m.pixel_y, m.color));
+        if self.selection == prev_sel && (!self.shows_magnifier() || next_mag == prev_mag) {
+            return OverlayCommand::None;
+        }
         OverlayCommand::Redraw
     }
 
@@ -855,7 +891,17 @@ impl OverlayState {
             self.toolbar_layout = None;
             return;
         };
-        let bounds = self.monitors[idx].info.logical_bounds();
+        let info = &self.monitors[idx].info;
+        let full = info.logical_bounds();
+        let wa = info.logical_work_area();
+        // When the selection fits within the taskbar-free work area (e.g., a maximized window),
+        // position the toolbar within `work_area` so it never parks inside the Windows taskbar
+        // strip even if Explorer raises `Shell_TrayWnd`.
+        let bounds = if sel.max_y() <= wa.max_y() + 1.0 && sel.min_y() >= wa.min_y() - 1.0 {
+            wa
+        } else {
+            full
+        };
         self.toolbar_layout = Some(ToolbarLayout::positioned_for_selection(
             &self.toolbar_model,
             sel,

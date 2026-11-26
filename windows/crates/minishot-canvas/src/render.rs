@@ -102,7 +102,7 @@ impl Renderer {
         // Active annotation selection handles / dashed bounding box (unclipped so border handles stay crisp).
         if let Some(sel_id) = selected_id {
             if let Some(ann) = annotations.iter().find(|a| a.id == sel_id && !a.hidden) {
-                draw_annotation_selection(pixmap, ann, xf, text);
+                draw_annotation_selection(pixmap, ann, scale, xf, text);
             }
         }
 
@@ -125,6 +125,160 @@ impl Renderer {
         }
     }
 
+    /// Pre-bakes a monitor's static `(bright_bg, dimmed_bg)` premultiplied pixmap pair once when
+    /// the overlay opens, eliminating per-frame full-screen premultiplication and dim-mask fills.
+    pub fn build_overlay_backgrounds(frozen: &RgbaImage) -> Option<(Pixmap, Pixmap)> {
+        let bright_bg = rgba_to_pixmap(frozen)?;
+        let mut dimmed_bg = bright_bg.clone();
+        let full_rect = RectF::new(
+            0.0,
+            0.0,
+            dimmed_bg.width() as f32,
+            dimmed_bg.height() as f32,
+        );
+        if let Some(path) = rect_path(full_rect) {
+            let dim_paint = solid_paint(RgbaColor::BLACK.with_alpha(0.35));
+            dimmed_bg.fill_path(
+                &path,
+                &dim_paint,
+                FillRule::Winding,
+                Transform::identity(),
+                None,
+            );
+        }
+        Some((bright_bg, dimmed_bg))
+    }
+
+    /// Computes a conservative physical-pixel bounding box enclosing every dynamic element drawn
+    /// on `monitor_index` (bright cutout, selection/hover border, resize handles, size badge,
+    /// magnifier loupe, floating toolbar + shadow, and locked canvas + handles/text outline).
+    /// Returns `None` when the monitor displays only the uniform dimmed background.
+    pub fn compute_overlay_dynamic_bounds(
+        overlay: &OverlayState,
+        monitor_index: usize,
+        text: &dyn TextRasterizer,
+    ) -> Option<RectI> {
+        let frozen = overlay.monitors().get(monitor_index)?;
+        let scale = if frozen.info.scale > 0.0 {
+            frozen.info.scale
+        } else {
+            1.0
+        };
+        let mon_w = frozen.image.width() as i32;
+        let mon_h = frozen.image.height() as i32;
+        let mon_bounds_px = RectI::new(0, 0, mon_w, mon_h);
+        let mon_size = frozen.info.logical_size();
+        let mon_bounds = RectF::new(0.0, 0.0, mon_size.width, mon_size.height);
+
+        let mut acc: Option<RectI> = None;
+        let mut include_px = |r: RectI| {
+            if let Some(clamped) = r.intersect(mon_bounds_px) {
+                acc = Some(match acc {
+                    Some(prev) => prev.union(clamped),
+                    None => clamped,
+                });
+            }
+        };
+        let logical_to_px = |r: RectF| -> RectI {
+            RectI::from_ltrb(
+                (r.min_x() * scale).floor() as i32,
+                (r.min_y() * scale).floor() as i32,
+                (r.max_x() * scale).ceil() as i32,
+                (r.max_y() * scale).ceil() as i32,
+            )
+        };
+
+        let (hole, _is_hover) = overlay_hole(overlay, monitor_index);
+        if let Some(h) = hole {
+            if let Some(h_px) = hole_pixel_rect(h, scale, mon_w, mon_h) {
+                include_px(h_px.inset(-2, -2));
+            }
+            // Covers selection/hover border + 8 resize handles (8x8 + 1.5 stroke + AA).
+            include_px(logical_to_px(h.inset(-8.0, -8.0)));
+        }
+
+        if overlay.active_monitor() == Some(monitor_index) {
+            if let Some(sel) = overlay.selection() {
+                // Generous conservative envelope covering `draw_size_badge` in both above-selection
+                // and inside-top-left positions without triggering GDI calls during mouse moves.
+                let badge_x0 = sel
+                    .min_x()
+                    .min(mon_bounds.max_x() - 244.0)
+                    .max(mon_bounds.min_x());
+                let badge_x1 = (sel.min_x() + 244.0).min(mon_bounds.max_x());
+                let badge_y0 = (sel.min_y() - 44.0).max(mon_bounds.min_y());
+                let badge_y1 = (sel.min_y() + 44.0).min(mon_bounds.max_y());
+                include_px(logical_to_px(
+                    RectF::new(
+                        badge_x0,
+                        badge_y0,
+                        (badge_x1 - badge_x0).max(0.0),
+                        (badge_y1 - badge_y0).max(0.0),
+                    )
+                    .inset(-2.0, -2.0),
+                ));
+            }
+
+            if let Some(layout) = overlay.toolbar_layout() {
+                // Covers card + 2 DIP drop shadow + 1 DIP border + AA.
+                include_px(logical_to_px(
+                    RectF::new(
+                        layout.origin.x,
+                        layout.origin.y,
+                        layout.size.width,
+                        layout.size.height,
+                    )
+                    .inset(-4.0, -4.0),
+                ));
+            }
+
+            if matches!(overlay.phase(), OverlayPhase::Locked) {
+                if let (Some(sel), Some(canvas)) = (overlay.selection(), overlay.canvas()) {
+                    let img = canvas.content().image();
+                    let canvas_rect = RectI::new(
+                        (sel.x * scale).round() as i32,
+                        (sel.y * scale).round() as i32,
+                        img.width() as i32,
+                        img.height() as i32,
+                    );
+                    include_px(canvas_rect.inset(-2, -2));
+
+                    if let Some(sel_id) = canvas.selected() {
+                        if let Some(ann) = canvas
+                            .annotations()
+                            .iter()
+                            .find(|a| a.id == sel_id && !a.hidden)
+                        {
+                            include_px(logical_to_px(
+                                ann.bounds_at_scale(text, canvas.content().scale())
+                                    .offset(sel.x, sel.y)
+                                    .inset(-8.0, -8.0),
+                            ));
+                        }
+                    }
+                    if let Some(edit_rect) = canvas.editing_text_rect(text) {
+                        include_px(logical_to_px(
+                            edit_rect.offset(sel.x, sel.y).inset(-8.0, -8.0),
+                        ));
+                    }
+                }
+            }
+        }
+
+        if overlay.shows_magnifier() {
+            if let Some((mi, pt)) = overlay.mouse() {
+                if mi == monitor_index {
+                    // Covers 15x15 grid + 2 DIP outer frame + info footer + AA.
+                    include_px(logical_to_px(
+                        magnifier_rect_logical(pt, mon_bounds).inset(-4.0, -4.0),
+                    ));
+                }
+            }
+        }
+
+        acc
+    }
+
     /// Renders a single monitor's complete fullscreen overlay frame into `pixmap` (sized to
     /// `monitor.bounds_px`), including frozen screenshot, 35% dim mask, cutout, selection/hover
     /// border, 8 resize handles, locked canvas, `W × H` size pill, 15×15 @ 8× magnifier, and toolbar.
@@ -142,111 +296,123 @@ impl Renderer {
         } else {
             1.0
         };
+        let mon_w = pixmap.width() as i32;
+        let mon_h = pixmap.height() as i32;
         let mon_size = frozen.info.logical_size();
         let mon_bounds = RectF::new(0.0, 0.0, mon_size.width, mon_size.height);
-        let xf = Transform::from_scale(scale, scale);
 
         // 1. Frozen desktop background.
         copy_rgba_slice_into_pixmap(&frozen.image, 0, 0, pixmap);
 
         // 2. Determine cutout hole (active selection or idle hovered window).
-        let (hole, is_hover) = if overlay.active_monitor() == Some(monitor_index) {
-            (overlay.selection(), false)
-        } else if matches!(overlay.phase(), OverlayPhase::Idle) {
-            match overlay.hover() {
-                Some((hi, rect)) if hi == monitor_index => (Some(rect), true),
-                _ => (None, false),
-            }
-        } else {
-            (None, false)
-        };
+        let (hole, is_hover) = overlay_hole(overlay, monitor_index);
+        let hole_px = hole.and_then(|h| hole_pixel_rect(h, scale, mon_w, mon_h));
 
-        // 3. 35% translucent dim mask outside the cutout hole.
+        // 3. 35% translucent dim mask outside the pixel-aligned cutout hole so full-frame renders
+        //    and dirty-rect incremental renders produce bit-identical pixels at every DPI.
         let dim_paint = solid_paint(RgbaColor::BLACK.with_alpha(0.35));
-        if let Some(h) = hole {
+        let full_px = RectF::new(0.0, 0.0, mon_w as f32, mon_h as f32);
+        if let Some(h_px) = hole_px {
             let mut pb = PathBuilder::new();
-            if let Some(r) = to_skia_rect(mon_bounds) {
+            if let Some(r) = to_skia_rect(full_px) {
                 pb.push_rect(r);
             }
-            if let Some(r) = to_skia_rect(h) {
+            if let Some(r) = Rect::from_xywh(
+                h_px.x as f32,
+                h_px.y as f32,
+                h_px.width as f32,
+                h_px.height as f32,
+            ) {
                 pb.push_rect(r);
             }
             if let Some(path) = pb.finish() {
-                pixmap.fill_path(&path, &dim_paint, FillRule::EvenOdd, xf, None);
-            }
-        } else if let Some(path) = rect_path(mon_bounds) {
-            pixmap.fill_path(&path, &dim_paint, FillRule::Winding, xf, None);
-        }
-
-        // 4. Locked interactive annotation canvas inside selection.
-        if matches!(overlay.phase(), OverlayPhase::Locked)
-            && overlay.active_monitor() == Some(monitor_index)
-        {
-            if let (Some(sel), Some(canvas)) = (overlay.selection(), overlay.canvas()) {
-                let offset_px = PointF::new(sel.x * scale, sel.y * scale);
-                Self::render_canvas_onto(
-                    pixmap,
-                    offset_px,
-                    canvas.content(),
-                    canvas.annotations(),
-                    canvas.selected(),
-                    canvas.editing_text_rect(text),
-                    text,
+                pixmap.fill_path(
+                    &path,
+                    &dim_paint,
+                    FillRule::EvenOdd,
+                    Transform::identity(),
+                    None,
                 );
             }
+        } else if let Some(path) = rect_path(full_px) {
+            pixmap.fill_path(
+                &path,
+                &dim_paint,
+                FillRule::Winding,
+                Transform::identity(),
+                None,
+            );
         }
 
-        // 5. Crisp selection or hover border.
-        if let Some(h) = hole {
-            let inset = if is_hover { 1.5 } else { -0.75 };
-            let lw = if is_hover { 3.0 } else { 1.5 };
-            if let Some(path) = rect_path(h.inset(inset, inset)) {
-                let border_paint = solid_paint(SYSTEM_BLUE);
-                let stroke = Stroke {
-                    width: lw,
-                    ..Stroke::default()
-                };
-                pixmap.stroke_path(&path, &border_paint, &stroke, xf, None);
-            }
-        }
+        draw_overlay_foreground(
+            pixmap,
+            overlay,
+            monitor_index,
+            frozen,
+            mon_bounds,
+            scale,
+            hole,
+            is_hover,
+            text,
+        );
+    }
 
-        // 6. 8 selection resize handles + `W × H` physical pixel size badge.
-        if overlay.active_monitor() == Some(monitor_index) {
-            if let Some(sel) = overlay.selection() {
-                if overlay.shows_handles() {
-                    for handle in SelectionHandle::ALL {
-                        draw_handle_box(pixmap, handle.point(sel), xf);
-                    }
-                }
-                draw_size_badge(pixmap, sel, mon_bounds, scale, text);
-            }
-        }
+    /// Incrementally updates `pixmap` inside `dirty_px` (automatically expanded to include all
+    /// current dynamic bounds so translucent shadows/borders never double-blend) using pre-baked
+    /// `bright_bg` and `dimmed_bg` pixmaps. Returns the exact updated pixel rectangle to upload.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_overlay_monitor_dirty(
+        pixmap: &mut Pixmap,
+        bright_bg: &Pixmap,
+        dimmed_bg: &Pixmap,
+        dirty_px: RectI,
+        overlay: &OverlayState,
+        monitor_index: usize,
+        text: &dyn TextRasterizer,
+    ) -> RectI {
+        let Some(frozen) = overlay.monitors().get(monitor_index) else {
+            return RectI::default();
+        };
+        let mon_w = pixmap.width() as i32;
+        let mon_h = pixmap.height() as i32;
+        let mon_bounds_px = RectI::new(0, 0, mon_w, mon_h);
 
-        // 7. 15x15 @ 8x pixel magnifier loupe.
-        if overlay.shows_magnifier() {
-            if let Some((mi, pt)) = overlay.mouse() {
-                if mi == monitor_index {
-                    draw_magnifier(pixmap, pt, overlay, frozen, mon_bounds, scale, text);
-                }
-            }
-        }
+        let curr_dyn = Self::compute_overlay_dynamic_bounds(overlay, monitor_index, text);
+        let expanded = match curr_dyn {
+            Some(curr) => dirty_px.union(curr),
+            None => dirty_px,
+        };
+        let Some(actual_dirty) = expanded.intersect(mon_bounds_px) else {
+            return RectI::default();
+        };
 
-        // 8. Floating toolbar.
-        if overlay.active_monitor() == Some(monitor_index) {
-            if let Some(layout) = overlay.toolbar_layout() {
-                let can_undo = overlay.canvas().is_some_and(CanvasState::can_undo);
-                let can_redo = overlay.canvas().is_some_and(CanvasState::can_redo);
-                render_toolbar_internal(
-                    pixmap,
-                    layout,
-                    overlay.toolbar_model(),
-                    scale,
-                    text,
-                    can_undo,
-                    can_redo,
-                );
-            }
-        }
+        let scale = if frozen.info.scale > 0.0 {
+            frozen.info.scale
+        } else {
+            1.0
+        };
+        let mon_size = frozen.info.logical_size();
+        let mon_bounds = RectF::new(0.0, 0.0, mon_size.width, mon_size.height);
+        let (hole, is_hover) = overlay_hole(overlay, monitor_index);
+        let hole_px = hole.and_then(|h| hole_pixel_rect(h, scale, mon_w, mon_h));
+
+        // Restore background strictly inside `actual_dirty` in a single non-overlapping pass:
+        // up to 4 dimmed strips around `hole_px ∩ actual_dirty`, plus the bright cutout itself.
+        restore_overlay_background(pixmap, bright_bg, dimmed_bg, actual_dirty, hole_px);
+
+        draw_overlay_foreground(
+            pixmap,
+            overlay,
+            monitor_index,
+            frozen,
+            mon_bounds,
+            scale,
+            hole,
+            is_hover,
+            text,
+        );
+
+        actual_dirty
     }
 
     /// Renders the floating toolbar (background card, tool/action buttons, swatches, size dots,
@@ -537,15 +703,195 @@ fn draw_non_redaction(
     }
 }
 
+fn overlay_hole(overlay: &OverlayState, monitor_index: usize) -> (Option<RectF>, bool) {
+    if overlay.active_monitor() == Some(monitor_index) {
+        (overlay.selection(), false)
+    } else if matches!(overlay.phase(), OverlayPhase::Idle) {
+        match overlay.hover() {
+            Some((hi, rect)) if hi == monitor_index => (Some(rect), true),
+            _ => (None, false),
+        }
+    } else {
+        (None, false)
+    }
+}
+
+fn hole_pixel_rect(hole: RectF, scale: f32, mon_w: i32, mon_h: i32) -> Option<RectI> {
+    let left = (hole.min_x() * scale).round() as i32;
+    let top = (hole.min_y() * scale).round() as i32;
+    let right = (hole.max_x() * scale).round() as i32;
+    let bottom = (hole.max_y() * scale).round() as i32;
+    RectI::from_ltrb(left, top, right, bottom).intersect(RectI::new(0, 0, mon_w, mon_h))
+}
+
+fn copy_pixmap_subrect(src: &Pixmap, dst: &mut Pixmap, rect: RectI) {
+    let bounds = RectI::new(
+        0,
+        0,
+        src.width().min(dst.width()) as i32,
+        src.height().min(dst.height()) as i32,
+    );
+    let Some(vis) = rect.intersect(bounds) else {
+        return;
+    };
+    let src_stride = src.width() as usize;
+    let dst_stride = dst.width() as usize;
+    let src_data = src.data();
+    let dst_data = dst.data_mut();
+    let x0 = vis.x as usize;
+    let row_bytes = (vis.width as usize) * 4;
+    for y in vis.y..vis.bottom() {
+        let s_off = ((y as usize) * src_stride + x0) * 4;
+        let d_off = ((y as usize) * dst_stride + x0) * 4;
+        dst_data[d_off..d_off + row_bytes].copy_from_slice(&src_data[s_off..s_off + row_bytes]);
+    }
+}
+
+fn restore_overlay_background(
+    pixmap: &mut Pixmap,
+    bright_bg: &Pixmap,
+    dimmed_bg: &Pixmap,
+    dirty_px: RectI,
+    hole_px: Option<RectI>,
+) {
+    let Some(h_vis) = hole_px.and_then(|h| h.intersect(dirty_px)) else {
+        copy_pixmap_subrect(dimmed_bg, pixmap, dirty_px);
+        return;
+    };
+
+    // Copy up to 4 non-overlapping dimmed strips surrounding `h_vis`, then copy `h_vis` once from
+    // `bright_bg`, so no pixel inside `dirty_px` is written twice.
+    if h_vis.y > dirty_px.y {
+        copy_pixmap_subrect(
+            dimmed_bg,
+            pixmap,
+            RectI::from_ltrb(dirty_px.x, dirty_px.y, dirty_px.right(), h_vis.y),
+        );
+    }
+    if h_vis.bottom() < dirty_px.bottom() {
+        copy_pixmap_subrect(
+            dimmed_bg,
+            pixmap,
+            RectI::from_ltrb(
+                dirty_px.x,
+                h_vis.bottom(),
+                dirty_px.right(),
+                dirty_px.bottom(),
+            ),
+        );
+    }
+    if h_vis.x > dirty_px.x {
+        copy_pixmap_subrect(
+            dimmed_bg,
+            pixmap,
+            RectI::from_ltrb(dirty_px.x, h_vis.y, h_vis.x, h_vis.bottom()),
+        );
+    }
+    if h_vis.right() < dirty_px.right() {
+        copy_pixmap_subrect(
+            dimmed_bg,
+            pixmap,
+            RectI::from_ltrb(h_vis.right(), h_vis.y, dirty_px.right(), h_vis.bottom()),
+        );
+    }
+    copy_pixmap_subrect(bright_bg, pixmap, h_vis);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_overlay_foreground(
+    pixmap: &mut Pixmap,
+    overlay: &OverlayState,
+    monitor_index: usize,
+    frozen: &crate::overlay::FrozenMonitor,
+    mon_bounds: RectF,
+    scale: f32,
+    hole: Option<RectF>,
+    is_hover: bool,
+    text: &dyn TextRasterizer,
+) {
+    let xf = Transform::from_scale(scale, scale);
+
+    // 4. Locked interactive annotation canvas inside selection.
+    if matches!(overlay.phase(), OverlayPhase::Locked)
+        && overlay.active_monitor() == Some(monitor_index)
+    {
+        if let (Some(sel), Some(canvas)) = (overlay.selection(), overlay.canvas()) {
+            let offset_px = PointF::new(sel.x * scale, sel.y * scale);
+            Renderer::render_canvas_onto(
+                pixmap,
+                offset_px,
+                canvas.content(),
+                canvas.annotations(),
+                canvas.selected(),
+                canvas.editing_text_rect(text),
+                text,
+            );
+        }
+    }
+
+    // 5. Crisp selection or hover border.
+    if let Some(h) = hole {
+        let inset = if is_hover { 1.5 } else { -0.75 };
+        let lw = if is_hover { 3.0 } else { 1.5 };
+        if let Some(path) = rect_path(h.inset(inset, inset)) {
+            let border_paint = solid_paint(SYSTEM_BLUE);
+            let stroke = Stroke {
+                width: lw,
+                ..Stroke::default()
+            };
+            pixmap.stroke_path(&path, &border_paint, &stroke, xf, None);
+        }
+    }
+
+    // 6. 8 selection resize handles + `W × H` physical pixel size badge.
+    if overlay.active_monitor() == Some(monitor_index) {
+        if let Some(sel) = overlay.selection() {
+            if overlay.shows_handles() {
+                for handle in SelectionHandle::ALL {
+                    draw_handle_box(pixmap, handle.point(sel), xf);
+                }
+            }
+            draw_size_badge(pixmap, sel, mon_bounds, scale, text);
+        }
+    }
+
+    // 7. 15x15 @ 8x pixel magnifier loupe.
+    if overlay.shows_magnifier() {
+        if let Some((mi, pt)) = overlay.mouse() {
+            if mi == monitor_index {
+                draw_magnifier(pixmap, pt, overlay, frozen, mon_bounds, scale, text);
+            }
+        }
+    }
+
+    // 8. Floating toolbar.
+    if overlay.active_monitor() == Some(monitor_index) {
+        if let Some(layout) = overlay.toolbar_layout() {
+            let can_undo = overlay.canvas().is_some_and(CanvasState::can_undo);
+            let can_redo = overlay.canvas().is_some_and(CanvasState::can_redo);
+            render_toolbar_internal(
+                pixmap,
+                layout,
+                overlay.toolbar_model(),
+                scale,
+                text,
+                can_undo,
+                can_redo,
+            );
+        }
+    }
+}
+
 fn draw_annotation_selection(
     pixmap: &mut Pixmap,
     ann: &Annotation,
+    scale: f32,
     xf: Transform,
     text: &dyn TextRasterizer,
 ) {
     let handles = ann.handles();
     if handles.is_empty() {
-        let b = ann.bounds(text);
+        let b = ann.bounds_at_scale(text, scale);
         if let Some(path) = rect_path(b) {
             let paint = solid_paint(SYSTEM_BLUE);
             let stroke = Stroke {
@@ -591,10 +937,21 @@ fn draw_size_badge(
     let h_px = (sel.height * scale).round() as i32;
     let label = format!("{w_px} × {h_px}");
     let style = TextStyle::new(11.0, false, RgbaColor::WHITE, scale);
-    let metrics = text.measure(&label, style);
+    let glyphs = text.rasterize(&label, style);
 
-    let box_w = metrics.width.ceil() + 10.0;
-    let box_h = metrics.height.max(metrics.line_height).ceil() + 4.0;
+    let (box_w, box_h) = match &glyphs {
+        Some(g) => (
+            g.logical_size.width.ceil() + 10.0,
+            g.logical_size.height.ceil() + 4.0,
+        ),
+        None => {
+            let metrics = text.measure(&label, style);
+            (
+                metrics.width.ceil() + 10.0,
+                metrics.height.max(metrics.line_height).ceil() + 4.0,
+            )
+        }
+    };
 
     let mut x = sel.min_x();
     let mut y = sel.min_y() - box_h - 4.0;
@@ -614,25 +971,15 @@ fn draw_size_badge(
         pixmap.fill_path(&path, &bg, FillRule::Winding, xf, None);
     }
 
-    if let Some(glyphs) = text.rasterize(&label, style) {
+    if let Some(glyphs) = glyphs {
         let dst_x = ((x + 5.0) * scale).round() as i32;
         let dst_y = ((y + 2.0) * scale).round() as i32;
         blit_rgba_over(pixmap, &glyphs.image, dst_x, dst_y);
     }
 }
 
-fn draw_magnifier(
-    pixmap: &mut Pixmap,
-    cursor_local: PointF,
-    overlay: &OverlayState,
-    frozen: &crate::overlay::FrozenMonitor,
-    mon_bounds: RectF,
-    scale: f32,
-    text: &dyn TextRasterizer,
-) {
-    let cells = MAGNIFIER_CELLS;
-    let zoom = MAGNIFIER_ZOOM;
-    let side = cells as f32 * zoom;
+fn magnifier_rect_logical(cursor_local: PointF, mon_bounds: RectF) -> RectF {
+    let side = MAGNIFIER_CELLS as f32 * MAGNIFIER_ZOOM;
     let label_h = 40.0_f32;
     let total_h = side + label_h;
 
@@ -649,40 +996,89 @@ fn draw_magnifier(
     let max_y = (mon_bounds.max_y() - total_h - 4.0).max(mon_bounds.min_y() + 4.0);
     x = x.clamp(mon_bounds.min_x() + 4.0, max_x).round();
     y = y.clamp(mon_bounds.min_y() + 4.0, max_y).round();
+    RectF::new(x, y, side, total_h)
+}
+
+fn draw_magnifier(
+    pixmap: &mut Pixmap,
+    cursor_local: PointF,
+    overlay: &OverlayState,
+    frozen: &crate::overlay::FrozenMonitor,
+    mon_bounds: RectF,
+    scale: f32,
+    text: &dyn TextRasterizer,
+) {
+    let cells = MAGNIFIER_CELLS;
+    let zoom = MAGNIFIER_ZOOM;
+    let side = cells as f32 * zoom;
+    let label_h = 40.0_f32;
+    let mag_rect = magnifier_rect_logical(cursor_local, mon_bounds);
+    let x = mag_rect.x;
+    let y = mag_rect.y;
 
     let xf = Transform::from_scale(scale, scale);
     let grid_box = RectF::new(x, y, side, side);
 
-    // 1. Black background behind the 15x15 pixel grid.
-    if let Some(path) = rect_path(grid_box) {
-        pixmap.fill_path(
-            &path,
-            &solid_paint(RgbaColor::BLACK),
-            FillRule::Winding,
-            xf,
-            None,
-        );
-    }
-
-    // 2. Render each visible source pixel as a crisp zoom x zoom cell.
+    // 1 & 2. Render the 15x15 magnified pixel cells directly into `pixmap` (replacing 225
+    //        individual PathBuilder/fill_path calls per frame with a single flat pixel loop).
     let center_px = (cursor_local.x * scale).floor() as i32;
     let center_py = (cursor_local.y * scale).floor() as i32;
     let half = cells / 2;
 
+    let cell_count = cells as usize;
+    let mut x_edges = [0i32; (MAGNIFIER_CELLS as usize) + 1];
+    let mut y_edges = [0i32; (MAGNIFIER_CELLS as usize) + 1];
+    for i in 0..=cell_count {
+        x_edges[i] = ((x + i as f32 * zoom) * scale).round() as i32;
+        y_edges[i] = ((y + i as f32 * zoom) * scale).round() as i32;
+    }
+
+    let pm_w = pixmap.width() as i32;
+    let pm_h = pixmap.height() as i32;
+    let pm_stride = pixmap.width() as usize;
+    let pm_data = pixmap.data_mut();
+    let img_w = frozen.image.width() as i32;
+    let img_h = frozen.image.height() as i32;
+
     for row in 0..cells {
-        let sy = center_py - half + row;
-        if sy < 0 || sy >= frozen.image.height() as i32 {
+        let py0 = y_edges[row as usize].clamp(0, pm_h);
+        let py1 = y_edges[row as usize + 1].clamp(0, pm_h);
+        if py0 >= py1 {
             continue;
         }
+        let sy = center_py - half + row;
+        let sy_valid = sy >= 0 && sy < img_h;
+
         for col in 0..cells {
-            let sx = center_px - half + col;
-            if sx < 0 || sx >= frozen.image.width() as i32 {
+            let px0 = x_edges[col as usize].clamp(0, pm_w);
+            let px1 = x_edges[col as usize + 1].clamp(0, pm_w);
+            if px0 >= px1 {
                 continue;
             }
-            if let Some(c) = frozen.image.pixel(sx as u32, sy as u32) {
-                let cell = RectF::new(x + col as f32 * zoom, y + row as f32 * zoom, zoom, zoom);
-                if let Some(path) = rect_path(cell) {
-                    pixmap.fill_path(&path, &solid_paint(c), FillRule::Winding, xf, None);
+            let sx = center_px - half + col;
+            let pixel_bytes = if sy_valid && sx >= 0 && sx < img_w {
+                if let Some(c) = frozen.image.pixel(sx as u32, sy as u32) {
+                    if c.a == 255 {
+                        [c.r, c.g, c.b, 255]
+                    } else {
+                        let pm = ColorU8::from_rgba(c.r, c.g, c.b, c.a).premultiply();
+                        // Composite over opaque black backdrop so grid cells are always opaque.
+                        [pm.red(), pm.green(), pm.blue(), 255]
+                    }
+                } else {
+                    [0, 0, 0, 255]
+                }
+            } else {
+                [0, 0, 0, 255]
+            };
+
+            let x_start = px0 as usize;
+            let x_end = px1 as usize;
+            for py in py0..py1 {
+                let row_off = (py as usize) * pm_stride;
+                for px in x_start..x_end {
+                    let off = (row_off + px) * 4;
+                    pm_data[off..off + 4].copy_from_slice(&pixel_bytes);
                 }
             }
         }
@@ -1449,7 +1845,7 @@ fn rgba_to_pixmap(img: &RgbaImage) -> Option<Pixmap> {
 }
 
 /// Copies a rectangular slice starting at `(src_x, src_y)` of `img` directly into `dst`,
-/// converting unpremultiplied RGBA8 to premultiplied RGBA8.
+/// converting unpremultiplied RGBA8 to premultiplied RGBA8 with an opaque fast path.
 fn copy_rgba_slice_into_pixmap(img: &RgbaImage, src_x: u32, src_y: u32, dst: &mut Pixmap) {
     let copy_w = dst.width().min(img.width().saturating_sub(src_x)) as usize;
     let copy_h = dst.height().min(img.height().saturating_sub(src_y)) as usize;
@@ -1460,24 +1856,28 @@ fn copy_rgba_slice_into_pixmap(img: &RgbaImage, src_x: u32, src_y: u32, dst: &mu
     let dst_stride = dst.width() as usize;
     let src_data = img.data();
     let dst_data = dst.data_mut();
+    let row_bytes = copy_w * 4;
 
     for y in 0..copy_h {
-        let s_row = ((src_y as usize) + y) * src_stride + (src_x as usize);
-        let d_row = y * dst_stride;
-        for x in 0..copy_w {
-            let si = (s_row + x) * 4;
-            let di = (d_row + x) * 4;
-            let pm = ColorU8::from_rgba(
-                src_data[si],
-                src_data[si + 1],
-                src_data[si + 2],
-                src_data[si + 3],
-            )
-            .premultiply();
-            dst_data[di] = pm.red();
-            dst_data[di + 1] = pm.green();
-            dst_data[di + 2] = pm.blue();
-            dst_data[di + 3] = pm.alpha();
+        let s_off = (((src_y as usize) + y) * src_stride + (src_x as usize)) * 4;
+        let d_off = (y * dst_stride) * 4;
+        let s_row = &src_data[s_off..s_off + row_bytes];
+        let d_row = &mut dst_data[d_off..d_off + row_bytes];
+        for (s_px, d_px) in s_row
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(d_row.as_chunks_mut::<4>().0.iter_mut())
+        {
+            let a = s_px[3];
+            if a == 255 {
+                *d_px = *s_px;
+            } else if a == 0 {
+                *d_px = [0, 0, 0, 0];
+            } else {
+                let pm = ColorU8::from_rgba(s_px[0], s_px[1], s_px[2], a).premultiply();
+                *d_px = [pm.red(), pm.green(), pm.blue(), pm.alpha()];
+            }
         }
     }
 }

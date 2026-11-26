@@ -42,7 +42,7 @@ extern "system" {
     fn MessageBeep(u_type: u32) -> i32;
 }
 
-use crate::common::{dip_to_px, is_modifier_vk};
+use crate::common::{compute_settings_layout, dip_to_px, is_modifier_vk};
 use crate::tray::load_window_icon;
 
 const SETTINGS_CLASS_NAME: &str = "MiniShotSettingsWindow";
@@ -106,8 +106,9 @@ impl SettingsWindowHost {
         }
 
         let (work_px, scale) = pick_monitor_for_settings();
-        let client_w = dip_to_px(460.0, scale, 420);
-        let client_h = dip_to_px(370.0, scale, 340);
+        let layout = compute_settings_layout(scale);
+        let client_w = layout.client_w;
+        let client_h = layout.client_h;
 
         let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
         let dpi = (scale * 96.0).round().max(96.0) as u32;
@@ -157,33 +158,30 @@ impl SettingsWindowHost {
         let mut settings = current.clone();
         settings.launch_at_login = is_launch_at_login_enabled();
 
-        let pad_x = dip_to_px(20.0, scale, 16);
-        let label_w = dip_to_px(110.0, scale, 96);
-        let ctrl_x = pad_x + label_w + dip_to_px(8.0, scale, 6);
-        let ctrl_w = client_w - ctrl_x - pad_x;
-        let row_h = dip_to_px(26.0, scale, 22);
-        let row_step = dip_to_px(34.0, scale, 28);
-        let header_h = dip_to_px(20.0, scale, 18);
-        let section_gap = dip_to_px(14.0, scale, 10);
-        let mut y = dip_to_px(16.0, scale, 12);
+        let pad_x = layout.pad_x;
+        let label_w = layout.label_w;
+        let ctrl_x = layout.ctrl_x;
+        let ctrl_w = layout.ctrl_w;
+        let label_y_off = layout.label_y_offset;
+        let row_h = layout.row_h;
+        let header_h = layout.header_h;
 
         // Section 1: 快捷键
         create_label(
             hwnd,
             "快捷键",
             pad_x,
-            y,
+            layout.y_sec_hotkey,
             client_w - pad_x * 2,
             header_h,
             font_header,
         );
-        y += header_h + dip_to_px(6.0, scale, 4);
 
         create_label(
             hwnd,
             "截图：",
             pad_x,
-            y + dip_to_px(3.0, scale, 2),
+            layout.y_capture_hk + label_y_off,
             label_w,
             row_h,
             font_regular,
@@ -192,20 +190,19 @@ impl SettingsWindowHost {
             hwnd,
             &settings.capture_hotkey.display,
             ctrl_x,
-            y,
+            layout.y_capture_hk,
             dip_to_px(170.0, scale, 140),
             row_h,
             ID_BTN_CAPTURE_HK,
             BS_PUSHBUTTON as u32 | WS_TABSTOP,
             font_regular,
         );
-        y += row_step;
 
         create_label(
             hwnd,
             "长截图：",
             pad_x,
-            y + dip_to_px(3.0, scale, 2),
+            layout.y_scroll_hk + label_y_off,
             label_w,
             row_h,
             font_regular,
@@ -214,32 +211,30 @@ impl SettingsWindowHost {
             hwnd,
             &settings.scroll_hotkey.display,
             ctrl_x,
-            y,
+            layout.y_scroll_hk,
             dip_to_px(170.0, scale, 140),
             row_h,
             ID_BTN_SCROLL_HK,
             BS_PUSHBUTTON as u32 | WS_TABSTOP,
             font_regular,
         );
-        y += row_step + section_gap;
 
         // Section 2: 输出
         create_label(
             hwnd,
             "输出",
             pad_x,
-            y,
+            layout.y_sec_output,
             client_w - pad_x * 2,
             header_h,
             font_header,
         );
-        y += header_h + dip_to_px(6.0, scale, 4);
 
         create_label(
             hwnd,
             "截图完成后：",
             pad_x,
-            y + dip_to_px(3.0, scale, 2),
+            layout.y_done + label_y_off,
             label_w,
             row_h,
             font_regular,
@@ -247,7 +242,7 @@ impl SettingsWindowHost {
         let combo_done = create_combobox(
             hwnd,
             ctrl_x,
-            y,
+            layout.y_done,
             ctrl_w,
             dip_to_px(160.0, scale, 120),
             ID_COMBO_DONE,
@@ -259,13 +254,12 @@ impl SettingsWindowHost {
                 select_combo_item(combo_done, i);
             }
         }
-        y += row_step;
 
         create_label(
             hwnd,
             "图片格式：",
             pad_x,
-            y + dip_to_px(3.0, scale, 2),
+            layout.y_format + label_y_off,
             label_w,
             row_h,
             font_regular,
@@ -273,7 +267,7 @@ impl SettingsWindowHost {
         let combo_format = create_combobox(
             hwnd,
             ctrl_x,
-            y,
+            layout.y_format,
             dip_to_px(120.0, scale, 100),
             dip_to_px(120.0, scale, 100),
             ID_COMBO_FORMAT,
@@ -285,13 +279,12 @@ impl SettingsWindowHost {
                 select_combo_item(combo_format, i);
             }
         }
-        y += row_step;
 
         create_label(
             hwnd,
             "保存位置：",
             pad_x,
-            y + dip_to_px(3.0, scale, 2),
+            layout.y_save_dir + label_y_off,
             label_w,
             row_h,
             font_regular,
@@ -302,7 +295,7 @@ impl SettingsWindowHost {
             hwnd,
             &settings.save_directory.to_string_lossy(),
             ctrl_x,
-            y,
+            layout.y_save_dir,
             edit_w,
             row_h,
             ID_EDIT_SAVE_DIR,
@@ -312,32 +305,30 @@ impl SettingsWindowHost {
             hwnd,
             "浏览…",
             ctrl_x + edit_w + dip_to_px(8.0, scale, 6),
-            y,
+            layout.y_save_dir,
             browse_w,
             row_h,
             ID_BTN_BROWSE,
             BS_PUSHBUTTON as u32 | WS_TABSTOP,
             font_regular,
         );
-        y += row_step + section_gap;
 
         // Section 3: 长截图
         create_label(
             hwnd,
             "长截图",
             pad_x,
-            y,
+            layout.y_sec_scroll,
             client_w - pad_x * 2,
             header_h,
             font_header,
         );
-        y += header_h + dip_to_px(6.0, scale, 4);
 
         create_label(
             hwnd,
             "滚动方式：",
             pad_x,
-            y + dip_to_px(3.0, scale, 2),
+            layout.y_scroll_mode + label_y_off,
             label_w,
             row_h,
             font_regular,
@@ -345,7 +336,7 @@ impl SettingsWindowHost {
         let combo_scroll = create_combobox(
             hwnd,
             ctrl_x,
-            y,
+            layout.y_scroll_mode,
             dip_to_px(150.0, scale, 120),
             dip_to_px(120.0, scale, 100),
             ID_COMBO_SCROLL,
@@ -357,25 +348,23 @@ impl SettingsWindowHost {
                 select_combo_item(combo_scroll, i);
             }
         }
-        y += row_step;
 
         let lbl_scroll_hint = create_label(
             hwnd,
             scroll_mode_hint(settings.scroll_mode),
             ctrl_x,
-            y,
+            layout.y_scroll_hint,
             ctrl_w,
-            dip_to_px(28.0, scale, 24),
+            layout.scroll_hint_h,
             font_caption,
         );
-        y += dip_to_px(30.0, scale, 26) + dip_to_px(6.0, scale, 4);
 
         // Section 4: 通用
         let chk_autostart = create_button(
             hwnd,
             "开机自动启动 MiniShot",
             pad_x,
-            y,
+            layout.y_autostart,
             client_w - pad_x * 2,
             row_h,
             ID_CHK_AUTOSTART,

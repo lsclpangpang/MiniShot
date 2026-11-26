@@ -110,16 +110,21 @@ impl EditorWindowHost {
         let toolbar_layout = ToolbarLayout::compute(&toolbar_model);
 
         // Choose the monitor under cursor (fallback to first monitor or 1920x1040 @ 1.0).
+        // Because `EditorInner::render_frame` blits the image at 1:1 physical pixels, convert the
+        // image's physical dimensions into DIPs using the target monitor's `initial_scale` so
+        // mixed-DPI captures open at an accurate initial client size.
         let (work_px, initial_scale) = pick_initial_monitor_work_area(content_scale);
         let work_dip = SizeF::new(
             work_px.width as f32 / initial_scale,
             work_px.height as f32 / initial_scale,
         );
-        let client_dip = compute_editor_initial_client_dip(
-            canvas.content().logical_size(),
-            toolbar_layout.size,
-            work_dip,
+        let img_phys = canvas.content().image();
+        let image_dip_for_monitor = SizeF::new(
+            img_phys.width() as f32 / initial_scale,
+            img_phys.height() as f32 / initial_scale,
         );
+        let client_dip =
+            compute_editor_initial_client_dip(image_dip_for_monitor, toolbar_layout.size, work_dip);
         let client_w_px = dip_to_px(client_dip.width, initial_scale, 480);
         let client_h_px = dip_to_px(client_dip.height, initial_scale, 300);
 
@@ -443,18 +448,23 @@ fn invalidate_hwnd(hwnd: HWND) {
 
 /// Applies Win32 scrollbar ranges/pages/positions strictly OUTSIDE any `RefCell` borrow so
 /// synchronous nested `WM_SIZE` dispatches (when a scrollbar appears or hides) never panic.
+///
+/// Captures `(orig_w, orig_h)` BEFORE `SetScrollInfo` because nested `WM_SIZE` updates
+/// `st.client_w_px` / `st.client_h_px` synchronously during `SetScrollInfo`; comparing against
+/// `(orig_w, orig_h)` guarantees Pass 1 always recomputes `SB_VERT.nPage` when `SB_HORZ` appears.
 fn apply_scrollbars(inner_rc: &Rc<RefCell<EditorInner>>) {
     for pass in 0..2 {
-        let info = {
+        let (hwnd, v_info, h_info, orig_w, orig_h) = {
             let mut st = inner_rc.borrow_mut();
             if st.updating_scrollbars {
                 return;
             }
             st.updating_scrollbars = true;
-            st.compute_scroll_infos()
+            let (orig_w, orig_h) = (st.client_w_px, st.client_h_px);
+            let (hwnd, v_info, h_info) = st.compute_scroll_infos();
+            (hwnd, v_info, h_info, orig_w, orig_h)
         };
 
-        let (hwnd, v_info, h_info) = info;
         let mut cr: RECT = unsafe { std::mem::zeroed() };
         unsafe {
             SetScrollInfo(hwnd, SB_VERT, &v_info, 1);
@@ -467,16 +477,15 @@ fn apply_scrollbars(inner_rc: &Rc<RefCell<EditorInner>>) {
         let size_changed = {
             let mut st = inner_rc.borrow_mut();
             st.updating_scrollbars = false;
-            if new_w != st.client_w_px || new_h != st.client_h_px {
+            let changed_from_orig = new_w != orig_w || new_h != orig_h;
+            if new_w != st.client_w_px || new_h != st.client_h_px || changed_from_orig {
                 st.client_w_px = new_w;
                 st.client_h_px = new_h;
                 st.recompute_toolbar_layout();
                 st.clamp_scroll();
                 st.dirty = true;
-                true
-            } else {
-                false
             }
+            changed_from_orig
         };
 
         if !size_changed || pass == 1 {

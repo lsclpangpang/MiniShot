@@ -1302,3 +1302,317 @@ fn render_toolbar_with_history_dims_disabled_undo_and_redo() {
         "enabled Redo icon should be brighter than disabled Redo icon"
     );
 }
+
+// ===========================================================================
+// 9. Incremental Dirty-Rect Parity, Taskbar Work-Area, Drag No-Op & Blur Cache
+// ===========================================================================
+
+#[test]
+fn dirty_rect_overlay_render_matches_full_render_pixel_for_pixel() {
+    let text = FallbackTextRasterizer;
+
+    for scale in [1.0_f32, 1.5_f32] {
+        let w = (640.0 * scale).round() as u32;
+        let h = (420.0 * scale).round() as u32;
+        let img = checkerboard_image(
+            w,
+            h,
+            16,
+            RgbaColor::rgb(210, 220, 235),
+            RgbaColor::rgb(70, 95, 130),
+        );
+        let frozen = FrozenMonitor {
+            info: MonitorInfo {
+                id: 0,
+                bounds_px: RectI::new(0, 0, w as i32, h as i32),
+                work_area_px: RectI::new(0, 0, w as i32, (h as i32) - (48.0 * scale) as i32),
+                scale,
+            },
+            image: img.clone(),
+        };
+        let win_rect = WindowRect {
+            bounds_px: RectI::new(
+                (40.0 * scale) as i32,
+                (30.0 * scale) as i32,
+                (260.0 * scale) as i32,
+                (180.0 * scale) as i32,
+            ),
+        };
+
+        let (bright_bg, dimmed_bg) = Renderer::build_overlay_backgrounds(&img).unwrap();
+        let mut inc_pm = Pixmap::new(w, h).unwrap();
+        let mut full_pm = Pixmap::new(w, h).unwrap();
+        let full_rect = RectI::new(0, 0, w as i32, h as i32);
+
+        let mut overlay = OverlayState::new(OverlayMode::Normal, vec![frozen], vec![win_rect]);
+        let mut last_dyn: Option<RectI> = None;
+
+        let mut assert_step_matches = |label: &str, ov: &OverlayState, first: bool| {
+            let curr_dyn = Renderer::compute_overlay_dynamic_bounds(ov, 0, &text);
+            let dirty = if first {
+                full_rect
+            } else {
+                match (last_dyn, curr_dyn) {
+                    (Some(a), Some(b)) => a.union(b),
+                    (Some(a), None) => a,
+                    (None, Some(b)) => b,
+                    (None, None) => RectI::default(),
+                }
+            };
+            if !dirty.is_empty() {
+                let _ = Renderer::render_overlay_monitor_dirty(
+                    &mut inc_pm,
+                    &bright_bg,
+                    &dimmed_bg,
+                    dirty,
+                    ov,
+                    0,
+                    &text,
+                );
+            }
+            last_dyn = curr_dyn;
+
+            Renderer::render_overlay_monitor(&mut full_pm, ov, 0, &text);
+            assert_eq!(
+                inc_pm.data(),
+                full_pm.data(),
+                "dirty-rect pixel mismatch at step `{label}` (scale={scale})"
+            );
+        };
+
+        // 1. Initial Idle hover inside window rect.
+        overlay.mouse_move(0, PointF::new(100.0, 90.0));
+        assert_step_matches("idle-hover-1", &overlay, true);
+
+        // 2. Idle hover moves outside window rect (magnifier moves, hover hole vanishes).
+        overlay.mouse_move(0, PointF::new(420.0, 260.0));
+        assert_step_matches("idle-hover-2", &overlay, false);
+
+        // 3. Creating drag across several frames (simulating coalesced drag frames too).
+        overlay.mouse_down(0, PointF::new(80.0, 60.0), 1, &text);
+        overlay.mouse_drag(0, PointF::new(220.0, 170.0), false);
+        assert_step_matches("creating-1", &overlay, false);
+
+        // Coalesce 2 drags before painting!
+        overlay.mouse_drag(0, PointF::new(340.0, 240.0), false);
+        overlay.mouse_drag(0, PointF::new(400.0, 280.0), false);
+        assert_step_matches("creating-coalesced", &overlay, false);
+
+        // Shrink selection back smaller to prove zero ghosting from old larger rect & badge.
+        overlay.mouse_drag(0, PointF::new(260.0, 190.0), false);
+        assert_step_matches("creating-shrink", &overlay, false);
+
+        // 4. Finish creation -> Selected (toolbar appears, magnifier hides).
+        overlay.mouse_up(0, PointF::new(260.0, 190.0));
+        assert_eq!(overlay.phase(), OverlayPhase::Selected);
+        assert_step_matches("selected", &overlay, false);
+
+        // 5. Move entire selection down-right.
+        overlay.mouse_down(0, PointF::new(170.0, 125.0), 1, &text);
+        overlay.mouse_drag(0, PointF::new(270.0, 185.0), false);
+        assert_step_matches("moving", &overlay, false);
+        overlay.mouse_up(0, PointF::new(270.0, 185.0));
+        assert_step_matches("moving-done", &overlay, false);
+
+        // 6. Resize bottom-right handle up-left.
+        let sel = overlay.selection().unwrap();
+        let br = SelectionHandle::BottomRight.point(sel);
+        overlay.mouse_down(0, br, 1, &text);
+        overlay.mouse_drag(0, PointF::new(br.x - 45.0, br.y - 30.0), false);
+        assert_step_matches("resizing", &overlay, false);
+        overlay.mouse_up(0, PointF::new(br.x - 45.0, br.y - 30.0));
+        assert_step_matches("resizing-done", &overlay, false);
+
+        // 7. Lock with Rect tool, draw a rect, then add a Text edit box.
+        let layout = overlay.toolbar_layout().unwrap().clone();
+        let rect_btn = layout
+            .items
+            .iter()
+            .find(|i| i.kind == ToolbarItemKind::Tool(Tool::Rect))
+            .unwrap();
+        overlay.mouse_down(
+            0,
+            PointF::new(
+                layout.origin.x + rect_btn.rect.mid_x(),
+                layout.origin.y + rect_btn.rect.mid_y(),
+            ),
+            1,
+            &text,
+        );
+        assert_eq!(overlay.phase(), OverlayPhase::Locked);
+        assert_step_matches("locked-toolbar-expanded", &overlay, false);
+
+        let locked_sel = overlay.selection().unwrap();
+        overlay.mouse_down(
+            0,
+            PointF::new(locked_sel.x + 15.0, locked_sel.y + 15.0),
+            1,
+            &text,
+        );
+        overlay.mouse_drag(
+            0,
+            PointF::new(locked_sel.x + 85.0, locked_sel.y + 65.0),
+            false,
+        );
+        overlay.mouse_up(0, PointF::new(locked_sel.x + 85.0, locked_sel.y + 65.0));
+        assert_step_matches("locked-rect-drawn", &overlay, false);
+
+        // 8. Switch to Text tool and start inline text edit.
+        let text_btn = *overlay
+            .toolbar_layout()
+            .unwrap()
+            .items
+            .iter()
+            .find(|i| i.kind == ToolbarItemKind::Tool(Tool::Text))
+            .unwrap();
+        let tb_origin = overlay.toolbar_layout().unwrap().origin;
+        overlay.mouse_down(
+            0,
+            PointF::new(
+                tb_origin.x + text_btn.rect.mid_x(),
+                tb_origin.y + text_btn.rect.mid_y(),
+            ),
+            1,
+            &text,
+        );
+        overlay.mouse_down(
+            0,
+            PointF::new(locked_sel.x + 30.0, locked_sel.y + 40.0),
+            1,
+            &text,
+        );
+        assert_step_matches("locked-text-editing", &overlay, false);
+    }
+}
+
+#[test]
+fn toolbar_respects_work_area_with_bottom_taskbar() {
+    let text = FallbackTextRasterizer;
+    // 1920x1080 monitor with 48px Windows taskbar at the bottom -> work_area height = 1032.
+    let frozen = FrozenMonitor {
+        info: MonitorInfo {
+            id: 0,
+            bounds_px: RectI::new(0, 0, 1920, 1080),
+            work_area_px: RectI::new(0, 0, 1920, 1032),
+            scale: 1.0,
+        },
+        image: RgbaImage::solid(1920, 1080, RgbaColor::rgb(200, 200, 200)),
+    };
+    let mut overlay = OverlayState::new(OverlayMode::Normal, vec![frozen], vec![]);
+
+    // Select a maximized window covering the entire work area (0, 0, 1920, 1032).
+    overlay.mouse_down(0, PointF::new(0.0, 0.0), 1, &text);
+    overlay.mouse_drag(0, PointF::new(1920.0, 1032.0), false);
+    overlay.mouse_up(0, PointF::new(1920.0, 1032.0));
+
+    let layout = overlay.toolbar_layout().expect("toolbar should exist");
+    let max_y = layout.origin.y + layout.size.height;
+    assert!(
+        max_y <= 1032.0,
+        "toolbar overflowed into Windows taskbar area: origin={:?} size={:?}",
+        layout.origin,
+        layout.size
+    );
+
+    // Expand Row 2 by picking a tool: toolbar must still stay strictly inside work_area!
+    let rect_btn = *layout
+        .items
+        .iter()
+        .find(|i| i.kind == ToolbarItemKind::Tool(Tool::Rect))
+        .unwrap();
+    overlay.mouse_down(
+        0,
+        PointF::new(
+            layout.origin.x + rect_btn.rect.mid_x(),
+            layout.origin.y + rect_btn.rect.mid_y(),
+        ),
+        1,
+        &text,
+    );
+    let expanded = overlay
+        .toolbar_layout()
+        .expect("expanded toolbar should exist");
+    let expanded_max_y = expanded.origin.y + expanded.size.height;
+    assert!(
+        expanded_max_y <= 1032.0,
+        "expanded Row-2 toolbar overflowed into Windows taskbar: origin={:?} size={:?}",
+        expanded.origin,
+        expanded.size
+    );
+}
+
+#[test]
+fn overlay_mouse_move_is_noop_in_selected_and_locked_phases() {
+    let text = FallbackTextRasterizer;
+    let mon = make_monitor(0, RectI::new(0, 0, 600, 400), 1.0, RgbaColor::WHITE);
+    let mut overlay = OverlayState::new(OverlayMode::Normal, vec![mon], vec![]);
+
+    overlay.mouse_down(0, PointF::new(50.0, 50.0), 1, &text);
+    overlay.mouse_drag(0, PointF::new(250.0, 200.0), false);
+    overlay.mouse_up(0, PointF::new(250.0, 200.0));
+    assert_eq!(overlay.phase(), OverlayPhase::Selected);
+
+    assert!(matches!(
+        overlay.mouse_move(0, PointF::new(120.0, 120.0)),
+        OverlayCommand::None
+    ));
+    assert!(matches!(
+        overlay.mouse_move(0, PointF::new(400.0, 300.0)),
+        OverlayCommand::None
+    ));
+
+    // Lock with Rect tool and confirm plain mouse moves still emit OverlayCommand::None.
+    let layout = overlay.toolbar_layout().unwrap().clone();
+    let rect_btn = layout
+        .items
+        .iter()
+        .find(|i| i.kind == ToolbarItemKind::Tool(Tool::Rect))
+        .unwrap();
+    overlay.mouse_down(
+        0,
+        PointF::new(
+            layout.origin.x + rect_btn.rect.mid_x(),
+            layout.origin.y + rect_btn.rect.mid_y(),
+        ),
+        1,
+        &text,
+    );
+    assert_eq!(overlay.phase(), OverlayPhase::Locked);
+    assert!(matches!(
+        overlay.mouse_move(0, PointF::new(140.0, 140.0)),
+        OverlayCommand::None
+    ));
+}
+
+#[test]
+fn redaction_patch_cache_and_large_radius_blur_stay_consistent() {
+    let edge = split_edge_image(
+        120,
+        80,
+        RgbaColor::rgb(20, 40, 60),
+        RgbaColor::rgb(230, 210, 190),
+    );
+    let content = CanvasContent::new(edge, 2.0);
+    let rect = RectF::new(5.0, 5.0, 50.0, 30.0);
+
+    // Large DPI-scaled radius (18 * 2 = 36 px) runs through O(1) 3-pass sliding-window box blur.
+    let first = content
+        .filtered_patch(RedactionEffect::Blur { radius: 18.0 }, rect)
+        .unwrap();
+    let second = content
+        .filtered_patch(RedactionEffect::Blur { radius: 18.0 }, rect)
+        .unwrap();
+    assert_eq!(first.1, second.1);
+    assert_eq!(first.0.data(), second.0.data());
+
+    // Solid color under large 36px blur must remain exact with zero dark edge halos.
+    let solid = RgbaImage::solid(80, 80, RgbaColor::rgb(240, 190, 150));
+    let blurred = apply_blur_patch(&solid, RectI::new(0, 0, 80, 80), 36.0).unwrap();
+    for &(x, y) in &[(0, 0), (79, 0), (0, 79), (79, 79), (40, 40)] {
+        assert_eq!(
+            blurred.pixel(x, y),
+            Some(RgbaColor::rgb(240, 190, 150)),
+            "halo or drift at ({x},{y}) for radius=36"
+        );
+    }
+}

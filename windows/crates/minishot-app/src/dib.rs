@@ -16,7 +16,8 @@ use windows_sys::Win32::Graphics::Gdi::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{UpdateLayeredWindow, ULW_ALPHA};
 
 use crate::common::{
-    premultiplied_rgba_to_bgra_into, rgba_to_bgra_into, rgba_to_premultiplied_bgra_into,
+    premultiplied_rgba_to_bgra_into, rgba_to_bgra_into, rgba_to_bgra_rect_into,
+    rgba_to_premultiplied_bgra_into,
 };
 
 pub struct DibSurface {
@@ -138,6 +139,18 @@ impl DibSurface {
             return;
         }
         premultiplied_rgba_to_bgra_into(pixmap.data(), self.buffer_mut());
+    }
+
+    /// Uploads only `rect` from a premultiplied RGBA `tiny_skia::Pixmap` into the premultiplied
+    /// BGRA DIB buffer, falling back to a full upload if surface dimensions changed.
+    pub fn copy_rect_from_pixmap(&mut self, pixmap: &Pixmap, rect: RectI) {
+        if pixmap.width() != self.width || pixmap.height() != self.height {
+            self.copy_from_pixmap(pixmap);
+            return;
+        }
+        let w = self.width;
+        let h = self.height;
+        rgba_to_bgra_rect_into(pixmap.data(), self.buffer_mut(), w, h, rect);
     }
 
     /// Uploads an unpremultiplied `RgbaImage` into the BGRA DIB buffer for `BitBlt`.
