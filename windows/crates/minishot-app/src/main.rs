@@ -1,11 +1,16 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+#[cfg_attr(not(windows), allow(dead_code))]
+mod common;
+
 #[cfg(windows)]
 mod controller;
 #[cfg(windows)]
 mod dib;
 #[cfg(windows)]
 mod editor_window;
+#[cfg(windows)]
+mod inline_edit;
 #[cfg(windows)]
 mod overlay_window;
 #[cfg(windows)]
