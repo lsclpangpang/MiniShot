@@ -1,12 +1,13 @@
 //! Interactive annotation canvas state machine (shared by fullscreen overlay and long-shot editor).
 
-use minishot_core::{PointF, RectF, RgbaImage};
+use minishot_core::{PointF, RectF, RgbaColor, RgbaImage};
 
 use crate::model::{
-    Annotation, AnnotationColor, AnnotationId, CanvasContent, RedactionMode, SizeLevel, Tool,
-    PALETTE,
+    Annotation, AnnotationColor, AnnotationId, AnnotationKind, CanvasContent, RedactionKind,
+    RedactionMode, ShapeKind, SizeLevel, Tool, MAX_UNDO_STEPS, PALETTE, TEXT_SIZES,
 };
-use crate::text::TextRasterizer;
+use crate::render::Renderer;
+use crate::text::{TextRasterizer, TextStyle};
 
 /// Active inline text-editing session synchronized with the native Win32 multiline `EDIT` box.
 #[derive(Debug, Clone, PartialEq)]
@@ -20,13 +21,18 @@ pub struct TextEditState {
     pub is_new: bool,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone)]
 enum DragState {
     None,
     Create(AnnotationId),
-    Move { last: PointF },
-    Handle { index: usize },
+    Move {
+        last: PointF,
+    },
+    Handle {
+        index: usize,
+        /// Fixed opposite corner when dragging a rectangular/ellipse/rect-redaction corner handle.
+        anchor: Option<PointF>,
+    },
 }
 
 pub struct CanvasState {
@@ -124,8 +130,35 @@ impl CanvasState {
         size: SizeLevel,
         redaction_mode: RedactionMode,
     ) {
-        let _ = (color, size, redaction_mode);
-        todo!("Stage 2 minishot-canvas: implement CanvasState::set_style")
+        self.color = color;
+        self.size = size;
+        self.redaction_mode = redaction_mode;
+
+        if let Some(edit) = &mut self.editing_text {
+            edit.color = color;
+            edit.size = size;
+            return;
+        }
+
+        let Some(sel_id) = self.selected else {
+            return;
+        };
+        let needs_update = self
+            .annotations
+            .iter()
+            .find(|a| a.id == sel_id)
+            .is_some_and(|a| (!a.is_redaction() && a.color != color) || a.size != size);
+
+        if needs_update {
+            let snap = self.snapshot();
+            self.push_undo(snap);
+            if let Some(ann) = self.annotations.iter_mut().find(|a| a.id == sel_id) {
+                if !ann.is_redaction() {
+                    ann.color = color;
+                }
+                ann.size = size;
+            }
+        }
     }
 
     /// Returns `true` if state changed and a redraw is needed.
@@ -135,18 +168,326 @@ impl CanvasState {
         click_count: u32,
         text: &dyn TextRasterizer,
     ) -> bool {
-        let _ = (p, click_count, text);
-        todo!("Stage 2 minishot-canvas: implement CanvasState::mouse_down")
+        if self.editing_text.is_some() {
+            self.commit_text();
+            return true;
+        }
+
+        // 1. Check resize handles on the currently selected annotation first (7px hit radius).
+        if let Some(sel_id) = self.selected {
+            if let Some(ann) = self.annotations.iter().find(|a| a.id == sel_id && !a.hidden) {
+                let handles = ann.handles();
+                if let Some(idx) = handles.iter().position(|h| h.distance_to(p) <= 7.0) {
+                    let anchor = match &ann.kind {
+                        AnnotationKind::Shape {
+                            kind: ShapeKind::Rect | ShapeKind::Ellipse,
+                            start,
+                            end,
+                        }
+                        | AnnotationKind::Redaction {
+                            start,
+                            end,
+                            points: None,
+                            ..
+                        } => {
+                            let corners = RectF::from_points(*start, *end).corners();
+                            Some(corners[(idx + 2) % 4])
+                        }
+                        _ => None,
+                    };
+                    self.pending_snapshot = Some(self.snapshot());
+                    self.drag = DragState::Handle { index: idx, anchor };
+                    return true;
+                }
+            }
+        }
+
+        // 2. Hit-test existing annotations from topmost visual layer downward.
+        let hit_id = Renderer::ordered(&self.annotations)
+            .into_iter()
+            .rev()
+            .find(|a| !a.hidden && a.hit_test(p, text))
+            .map(|a| a.id);
+
+        if let Some(id) = hit_id {
+            self.selected = Some(id);
+            if click_count >= 2 {
+                if let Some(idx) = self.annotations.iter().position(|a| a.id == id) {
+                    if let AnnotationKind::Text { origin, text: body } = &self.annotations[idx].kind
+                    {
+                        let edit = TextEditState {
+                            annotation_id: Some(id),
+                            origin: *origin,
+                            text: body.clone(),
+                            color: self.annotations[idx].color,
+                            size: self.annotations[idx].size,
+                            is_new: false,
+                        };
+                        self.text_snapshot = Some(self.snapshot());
+                        self.annotations[idx].hidden = true;
+                        self.selected = None;
+                        self.editing_text = Some(edit);
+                        self.drag = DragState::None;
+                        return true;
+                    }
+                }
+            }
+            self.pending_snapshot = Some(self.snapshot());
+            self.drag = DragState::Move { last: p };
+            return true;
+        }
+
+        // 3. Clicked empty space: deselect, and if a tool is active, begin creating.
+        let had_selected = self.selected.take().is_some();
+        let Some(tool) = self.tool else {
+            return had_selected;
+        };
+
+        if tool == Tool::Text {
+            let font_size = TEXT_SIZES[self.size.index()];
+            let line_h = text.default_line_height(font_size);
+            let origin = PointF::new(p.x, p.y - line_h * 0.5);
+            self.text_snapshot = Some(self.snapshot());
+            self.editing_text = Some(TextEditState {
+                annotation_id: None,
+                origin,
+                text: String::new(),
+                color: self.color,
+                size: self.size,
+                is_new: true,
+            });
+            self.drag = DragState::None;
+            return true;
+        }
+
+        let id = self.alloc_id();
+        let ann = match tool {
+            Tool::Rect => Annotation::new(
+                id,
+                self.color,
+                self.size,
+                AnnotationKind::Shape {
+                    kind: ShapeKind::Rect,
+                    start: p,
+                    end: p,
+                },
+            ),
+            Tool::Ellipse => Annotation::new(
+                id,
+                self.color,
+                self.size,
+                AnnotationKind::Shape {
+                    kind: ShapeKind::Ellipse,
+                    start: p,
+                    end: p,
+                },
+            ),
+            Tool::Line => Annotation::new(
+                id,
+                self.color,
+                self.size,
+                AnnotationKind::Shape {
+                    kind: ShapeKind::Line,
+                    start: p,
+                    end: p,
+                },
+            ),
+            Tool::Arrow => Annotation::new(
+                id,
+                self.color,
+                self.size,
+                AnnotationKind::Shape {
+                    kind: ShapeKind::Arrow,
+                    start: p,
+                    end: p,
+                },
+            ),
+            Tool::Pen => Annotation::new(
+                id,
+                self.color,
+                self.size,
+                AnnotationKind::Pen {
+                    points: vec![p],
+                    highlighter: false,
+                },
+            ),
+            Tool::Highlighter => Annotation::new(
+                id,
+                self.color,
+                self.size,
+                AnnotationKind::Pen {
+                    points: vec![p],
+                    highlighter: true,
+                },
+            ),
+            Tool::Mosaic | Tool::Blur => {
+                let kind = if tool == Tool::Mosaic {
+                    RedactionKind::Mosaic
+                } else {
+                    RedactionKind::Blur
+                };
+                let points = match self.redaction_mode {
+                    RedactionMode::Rect => None,
+                    RedactionMode::Brush => Some(vec![p]),
+                };
+                Annotation::new(
+                    id,
+                    RgbaColor::TRANSPARENT,
+                    self.size,
+                    AnnotationKind::Redaction {
+                        kind,
+                        start: p,
+                        end: p,
+                        points,
+                    },
+                )
+            }
+            Tool::Counter => {
+                let next_num = self
+                    .annotations
+                    .iter()
+                    .filter_map(|a| match a.kind {
+                        AnnotationKind::Counter { number, .. } => Some(number),
+                        _ => None,
+                    })
+                    .max()
+                    .unwrap_or(0)
+                    + 1;
+                Annotation::new(
+                    id,
+                    self.color,
+                    self.size,
+                    AnnotationKind::Counter {
+                        center: p,
+                        number: next_num,
+                    },
+                )
+            }
+            Tool::Text => unreachable!(),
+        };
+
+        let snap = self.snapshot();
+        self.push_undo(snap);
+        self.annotations.push(ann);
+
+        if tool == Tool::Counter {
+            self.selected = Some(id);
+            self.drag = DragState::Move { last: p };
+        } else {
+            self.drag = DragState::Create(id);
+        }
+        true
     }
 
     pub fn mouse_move(&mut self, p: PointF, shift: bool) -> bool {
-        let _ = (p, shift);
-        todo!("Stage 2 minishot-canvas: implement CanvasState::mouse_move")
+        match self.drag.clone() {
+            DragState::None => false,
+            DragState::Create(id) => {
+                let Some(ann) = self.annotations.iter_mut().find(|a| a.id == id) else {
+                    return false;
+                };
+                match &mut ann.kind {
+                    AnnotationKind::Shape { kind, start, end } => {
+                        *end = if shift {
+                            Annotation::constrain_point(*start, p, *kind)
+                        } else {
+                            p
+                        };
+                    }
+                    AnnotationKind::Pen { points, .. } => {
+                        points.push(p);
+                    }
+                    AnnotationKind::Redaction { end, points, .. } => {
+                        if let Some(pts) = points {
+                            pts.push(p);
+                        } else {
+                            *end = p;
+                        }
+                    }
+                    AnnotationKind::Text { .. } | AnnotationKind::Counter { .. } => {}
+                }
+                true
+            }
+            DragState::Move { last } => {
+                let Some(sel_id) = self.selected else {
+                    return false;
+                };
+                self.commit_pending_snapshot();
+                if let Some(ann) = self.annotations.iter_mut().find(|a| a.id == sel_id) {
+                    ann.move_by(p.x - last.x, p.y - last.y);
+                }
+                self.drag = DragState::Move { last: p };
+                true
+            }
+            DragState::Handle { index, anchor } => {
+                let Some(sel_id) = self.selected else {
+                    return false;
+                };
+                self.commit_pending_snapshot();
+                if let Some(ann) = self.annotations.iter_mut().find(|a| a.id == sel_id) {
+                    if let Some(anc) = anchor {
+                        match &mut ann.kind {
+                            AnnotationKind::Shape { kind, start, end } => {
+                                *start = anc;
+                                *end = if shift {
+                                    Annotation::constrain_point(anc, p, *kind)
+                                } else {
+                                    p
+                                };
+                            }
+                            AnnotationKind::Redaction {
+                                start,
+                                end,
+                                points: None,
+                                ..
+                            } => {
+                                *start = anc;
+                                *end = p;
+                            }
+                            _ => ann.move_handle(index, p),
+                        }
+                    } else if shift {
+                        match &mut ann.kind {
+                            AnnotationKind::Shape {
+                                kind: kind @ (ShapeKind::Line | ShapeKind::Arrow),
+                                start,
+                                end,
+                            } => {
+                                if index == 0 {
+                                    *start = Annotation::constrain_point(*end, p, *kind);
+                                } else {
+                                    *end = Annotation::constrain_point(*start, p, *kind);
+                                }
+                            }
+                            _ => ann.move_handle(index, p),
+                        }
+                    } else {
+                        ann.move_handle(index, p);
+                    }
+                }
+                true
+            }
+        }
     }
 
-    pub fn mouse_up(&mut self, p: PointF) -> bool {
-        let _ = p;
-        todo!("Stage 2 minishot-canvas: implement CanvasState::mouse_up")
+    pub fn mouse_up(&mut self, _p: PointF) -> bool {
+        let prev = std::mem::replace(&mut self.drag, DragState::None);
+        self.pending_snapshot = None;
+        match prev {
+            DragState::Create(id) => {
+                if let Some(idx) = self.annotations.iter().position(|a| a.id == id) {
+                    if self.annotations[idx].is_trivial() {
+                        self.annotations.remove(idx);
+                        let _ = self.undo_stack.pop();
+                    } else if !matches!(self.annotations[idx].kind, AnnotationKind::Pen { .. }) {
+                        self.selected = Some(id);
+                    }
+                }
+                true
+            }
+            DragState::Move { .. } | DragState::Handle { .. } => true,
+            DragState::None => false,
+        }
     }
 
     pub fn update_editing_text(&mut self, new_text: String) {
@@ -157,20 +498,85 @@ impl CanvasState {
 
     /// Computes the logical box for positioning the native inline text editor.
     pub fn editing_text_rect(&self, text: &dyn TextRasterizer) -> Option<RectF> {
-        let _ = text;
-        todo!("Stage 2 minishot-canvas: implement CanvasState::editing_text_rect")
+        let edit = self.editing_text.as_ref()?;
+        let font_size = TEXT_SIZES[edit.size.index()];
+        let style = TextStyle::new(font_size, true, edit.color, 1.0);
+        let metrics = text.measure(&edit.text, style);
+        let line_h = text.default_line_height(font_size);
+        let w = (metrics.width + 12.0).max(40.0);
+        let h = metrics.height.max(line_h);
+        Some(RectF::new(edit.origin.x, edit.origin.y, w, h))
     }
 
     pub fn commit_text(&mut self) -> bool {
-        todo!("Stage 2 minishot-canvas: implement CanvasState::commit_text")
+        let Some(edit) = self.editing_text.take() else {
+            return false;
+        };
+        let before = self.text_snapshot.take().unwrap_or_default();
+
+        if edit.text.trim().is_empty() {
+            if !edit.is_new {
+                if let Some(id) = edit.annotation_id {
+                    self.push_undo(before);
+                    self.annotations.retain(|a| a.id != id);
+                }
+            }
+        } else if edit.is_new {
+            let id = self.alloc_id();
+            self.push_undo(before);
+            self.annotations.push(Annotation::new(
+                id,
+                edit.color,
+                edit.size,
+                AnnotationKind::Text {
+                    origin: edit.origin,
+                    text: edit.text,
+                },
+            ));
+        } else if let Some(id) = edit.annotation_id {
+            let changed = self.annotations.iter().find(|a| a.id == id).is_some_and(|a| {
+                a.color != edit.color
+                    || a.size != edit.size
+                    || matches!(&a.kind, AnnotationKind::Text { text, .. } if *text != edit.text)
+            });
+            if changed {
+                self.push_undo(before);
+            }
+            if let Some(ann) = self.annotations.iter_mut().find(|a| a.id == id) {
+                ann.hidden = false;
+                ann.color = edit.color;
+                ann.size = edit.size;
+                if let AnnotationKind::Text { text, .. } = &mut ann.kind {
+                    *text = edit.text;
+                }
+            }
+        }
+        true
     }
 
     pub fn cancel_text(&mut self) -> bool {
-        todo!("Stage 2 minishot-canvas: implement CanvasState::cancel_text")
+        let Some(edit) = self.editing_text.take() else {
+            return false;
+        };
+        self.text_snapshot = None;
+        if !edit.is_new {
+            if let Some(id) = edit.annotation_id {
+                if let Some(ann) = self.annotations.iter_mut().find(|a| a.id == id) {
+                    ann.hidden = false;
+                }
+            }
+        }
+        true
     }
 
     pub fn delete_selected(&mut self) -> bool {
-        todo!("Stage 2 minishot-canvas: implement CanvasState::delete_selected")
+        let Some(sel_id) = self.selected.take() else {
+            return false;
+        };
+        let snap = self.snapshot();
+        self.push_undo(snap);
+        self.annotations.retain(|a| a.id != sel_id);
+        true
     }
 
     pub fn deselect(&mut self) -> bool {
@@ -183,37 +589,75 @@ impl CanvasState {
     }
 
     pub fn nudge_selected(&mut self, dx: f32, dy: f32) -> bool {
-        let _ = (dx, dy);
-        todo!("Stage 2 minishot-canvas: implement CanvasState::nudge_selected")
+        let Some(sel_id) = self.selected else {
+            return false;
+        };
+        let snap = self.snapshot();
+        self.push_undo(snap);
+        if let Some(ann) = self.annotations.iter_mut().find(|a| a.id == sel_id) {
+            ann.move_by(dx, dy);
+            true
+        } else {
+            false
+        }
     }
 
     pub fn undo(&mut self) -> bool {
-        todo!("Stage 2 minishot-canvas: implement CanvasState::undo")
+        let _ = self.commit_text();
+        let Some(previous) = self.undo_stack.pop() else {
+            return false;
+        };
+        let current = std::mem::replace(&mut self.annotations, previous);
+        self.redo_stack.push(current);
+        self.selected = None;
+        true
     }
 
     pub fn redo(&mut self) -> bool {
-        todo!("Stage 2 minishot-canvas: implement CanvasState::redo")
+        let _ = self.commit_text();
+        let Some(next) = self.redo_stack.pop() else {
+            return false;
+        };
+        let current = std::mem::replace(&mut self.annotations, next);
+        self.undo_stack.push(current);
+        self.selected = None;
+        true
     }
 
     /// Commits any pending inline text and composites the final image at physical pixel scale.
     pub fn render(&mut self, text: &dyn TextRasterizer) -> Option<RgbaImage> {
-        let _ = text;
-        todo!("Stage 2 minishot-canvas: implement CanvasState::render")
+        let _ = self.commit_text();
+        Renderer::render_final(&self.content, &self.annotations, text)
     }
 
-    #[allow(dead_code)]
+    fn snapshot(&self) -> Vec<Annotation> {
+        self.annotations
+            .iter()
+            .map(|a| {
+                let mut cloned = a.clone();
+                cloned.hidden = false;
+                cloned
+            })
+            .collect()
+    }
+
+    fn push_undo(&mut self, snapshot: Vec<Annotation>) {
+        self.undo_stack.push(snapshot);
+        self.redo_stack.clear();
+        if self.undo_stack.len() > MAX_UNDO_STEPS {
+            self.undo_stack.remove(0);
+        }
+    }
+
+    fn commit_pending_snapshot(&mut self) {
+        if let Some(snap) = self.pending_snapshot.take() {
+            self.push_undo(snap);
+        }
+    }
+
     fn alloc_id(&mut self) -> AnnotationId {
         let id = AnnotationId(self.next_id);
         self.next_id += 1;
         id
-    }
-
-    #[allow(dead_code)]
-    fn _keep_fields_referenced(&self) {
-        let _ = (
-            &self.text_snapshot,
-            &self.pending_snapshot,
-            &self.drag,
-        );
     }
 }
