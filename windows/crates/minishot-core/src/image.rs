@@ -315,13 +315,7 @@ pub struct RgbaImage {
 
 impl RgbaImage {
     pub fn new(width: u32, height: u32, data: Vec<u8>) -> Result<Self, ImageError> {
-        if width == 0 || height == 0 {
-            return Err(ImageError::InvalidDimensions { width, height });
-        }
-        let expected = (width as usize)
-            .checked_mul(height as usize)
-            .and_then(|px| px.checked_mul(4))
-            .ok_or(ImageError::InvalidDimensions { width, height })?;
+        let expected = checked_rgba_len(width, height)?;
         if data.len() != expected {
             return Err(ImageError::BufferSizeMismatch {
                 expected,
@@ -337,7 +331,7 @@ impl RgbaImage {
 
     pub fn solid(width: u32, height: u32, color: RgbaColor) -> Self {
         let count = (width as usize).saturating_mul(height as usize);
-        let mut data = Vec::with_capacity(count * 4);
+        let mut data = Vec::with_capacity(count.saturating_mul(4));
         for _ in 0..count {
             data.extend_from_slice(&[color.r, color.g, color.b, color.a]);
         }
@@ -350,13 +344,47 @@ impl RgbaImage {
 
     /// Converts a top-down Win32 BGRA8 buffer into an RGBA8 `RgbaImage`.
     pub fn from_bgra_top_down(width: u32, height: u32, bgra: &[u8]) -> Result<Self, ImageError> {
-        let _ = (width, height, bgra);
-        todo!("Stage 2 minishot-core: implement from_bgra_top_down")
+        let expected = checked_rgba_len(width, height)?;
+        if bgra.len() != expected {
+            return Err(ImageError::BufferSizeMismatch {
+                expected,
+                actual: bgra.len(),
+            });
+        }
+        let mut data = vec![0u8; expected];
+        for (dst, src) in data
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(bgra.as_chunks::<4>().0)
+        {
+            dst[0] = src[2];
+            dst[1] = src[1];
+            dst[2] = src[0];
+            dst[3] = src[3];
+        }
+        Ok(Self {
+            width,
+            height,
+            data,
+        })
     }
 
     /// Converts this RGBA8 image into a top-down Win32 BGRA8 buffer.
     pub fn to_bgra_top_down(&self) -> Vec<u8> {
-        todo!("Stage 2 minishot-core: implement to_bgra_top_down")
+        let mut bgra = vec![0u8; self.data.len()];
+        for (dst, src) in bgra
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(self.data.as_chunks::<4>().0)
+        {
+            dst[0] = src[2];
+            dst[1] = src[1];
+            dst[2] = src[0];
+            dst[3] = src[3];
+        }
+        bgra
     }
 
     pub const fn width(&self) -> u32 {
@@ -405,19 +433,377 @@ impl RgbaImage {
 
     /// Crops `rect` (clamped to image bounds). Returns `None` if intersection is empty.
     pub fn crop(&self, rect: RectI) -> Option<RgbaImage> {
-        let _ = rect;
-        todo!("Stage 2 minishot-core: implement crop")
+        if self.width == 0 || self.height == 0 || rect.is_empty() {
+            return None;
+        }
+        let img_w = i64::from(self.width);
+        let img_h = i64::from(self.height);
+        let x0 = i64::from(rect.x).clamp(0, img_w);
+        let y0 = i64::from(rect.y).clamp(0, img_h);
+        let x1 = (i64::from(rect.x) + i64::from(rect.width)).clamp(0, img_w);
+        let y1 = (i64::from(rect.y) + i64::from(rect.height)).clamp(0, img_h);
+        if x1 <= x0 || y1 <= y0 {
+            return None;
+        }
+
+        let crop_w = (x1 - x0) as u32;
+        let crop_h = (y1 - y0) as u32;
+        let row_bytes = (crop_w as usize).checked_mul(4)?;
+        let total_bytes = row_bytes.checked_mul(crop_h as usize)?;
+        let src_stride = (self.width as usize) * 4;
+        let x0_bytes = (x0 as usize) * 4;
+
+        let mut out = vec![0u8; total_bytes];
+        for row in 0..(crop_h as usize) {
+            let src_start = ((y0 as usize) + row) * src_stride + x0_bytes;
+            let dst_start = row * row_bytes;
+            out[dst_start..dst_start + row_bytes]
+                .copy_from_slice(&self.data[src_start..src_start + row_bytes]);
+        }
+        Some(RgbaImage {
+            width: crop_w,
+            height: crop_h,
+            data: out,
+        })
     }
 
     /// Resizes using bilinear interpolation (used for thumbnails and horizontal downsampling).
     pub fn resize_bilinear(&self, dst_w: u32, dst_h: u32) -> Option<RgbaImage> {
-        let _ = (dst_w, dst_h);
-        todo!("Stage 2 minishot-core: implement resize_bilinear")
+        if self.width == 0 || self.height == 0 || dst_w == 0 || dst_h == 0 {
+            return None;
+        }
+        if dst_w == self.width && dst_h == self.height {
+            return Some(self.clone());
+        }
+
+        let out_len = checked_rgba_len(dst_w, dst_h).ok()?;
+        let src_w = self.width as usize;
+        let src_h = self.height as usize;
+        let dw = dst_w as usize;
+        let dh = dst_h as usize;
+
+        let x_samples: Vec<(usize, usize, f32)> = (0..dw)
+            .map(|x| {
+                let sx = (((x as f64 + 0.5) * src_w as f64) / dw as f64 - 0.5)
+                    .clamp(0.0, (src_w - 1) as f64);
+                let x0 = sx.floor() as usize;
+                let x1 = (x0 + 1).min(src_w - 1);
+                (x0, x1, (sx - x0 as f64) as f32)
+            })
+            .collect();
+
+        let mut out = vec![0u8; out_len];
+        let src_stride = src_w * 4;
+
+        for y in 0..dh {
+            let sy = (((y as f64 + 0.5) * src_h as f64) / dh as f64 - 0.5)
+                .clamp(0.0, (src_h - 1) as f64);
+            let y0 = sy.floor() as usize;
+            let y1 = (y0 + 1).min(src_h - 1);
+            let fy = (sy - y0 as f64) as f32;
+
+            let row0 = &self.data[y0 * src_stride..(y0 + 1) * src_stride];
+            let row1 = &self.data[y1 * src_stride..(y1 + 1) * src_stride];
+            let dst_row = &mut out[y * dw * 4..(y + 1) * dw * 4];
+
+            for (x, &(x0, x1, fx)) in x_samples.iter().enumerate() {
+                let p00 = &row0[x0 * 4..x0 * 4 + 4];
+                let p10 = &row0[x1 * 4..x1 * 4 + 4];
+                let p01 = &row1[x0 * 4..x0 * 4 + 4];
+                let p11 = &row1[x1 * 4..x1 * 4 + 4];
+
+                let w00 = (1.0 - fx) * (1.0 - fy);
+                let w10 = fx * (1.0 - fy);
+                let w01 = (1.0 - fx) * fy;
+                let w11 = fx * fy;
+
+                let dst_px = &mut dst_row[x * 4..x * 4 + 4];
+                if p00[3] == 255 && p10[3] == 255 && p01[3] == 255 && p11[3] == 255 {
+                    dst_px[0] = (p00[0] as f32 * w00
+                        + p10[0] as f32 * w10
+                        + p01[0] as f32 * w01
+                        + p11[0] as f32 * w11)
+                        .round()
+                        .clamp(0.0, 255.0) as u8;
+                    dst_px[1] = (p00[1] as f32 * w00
+                        + p10[1] as f32 * w10
+                        + p01[1] as f32 * w01
+                        + p11[1] as f32 * w11)
+                        .round()
+                        .clamp(0.0, 255.0) as u8;
+                    dst_px[2] = (p00[2] as f32 * w00
+                        + p10[2] as f32 * w10
+                        + p01[2] as f32 * w01
+                        + p11[2] as f32 * w11)
+                        .round()
+                        .clamp(0.0, 255.0) as u8;
+                    dst_px[3] = 255;
+                } else {
+                    // Premultiplied interpolation avoids dark halos near transparent edges.
+                    let a00 = (p00[3] as f32) * w00;
+                    let a10 = (p10[3] as f32) * w10;
+                    let a01 = (p01[3] as f32) * w01;
+                    let a11 = (p11[3] as f32) * w11;
+                    let a_sum = a00 + a10 + a01 + a11;
+                    if a_sum <= 1e-6 {
+                        dst_px.copy_from_slice(&[0, 0, 0, 0]);
+                    } else {
+                        let inv_a = 1.0 / a_sum;
+                        for ch in 0..3 {
+                            let c = (p00[ch] as f32 * a00
+                                + p10[ch] as f32 * a10
+                                + p01[ch] as f32 * a01
+                                + p11[ch] as f32 * a11)
+                                * inv_a;
+                            dst_px[ch] = c.round().clamp(0.0, 255.0) as u8;
+                        }
+                        dst_px[3] = a_sum.round().clamp(0.0, 255.0) as u8;
+                    }
+                }
+            }
+        }
+
+        Some(RgbaImage {
+            width: dst_w,
+            height: dst_h,
+            data: out,
+        })
     }
 
-    /// Copies `src` pixels directly onto `self` at `(dst_x, dst_y)` (clamped).
+    /// Alpha-blends `src` onto `self` at `(dst_x, dst_y)` using Porter-Duff source-over (clamped).
+    /// Opaque source pixels (`a == 255`) overwrite directly; transparent pixels (`a == 0`) leave
+    /// destination pixels untouched.
     pub fn blit(&mut self, src: &RgbaImage, dst_x: i32, dst_y: i32) {
-        let _ = (src, dst_x, dst_y);
-        todo!("Stage 2 minishot-core: implement blit")
+        if self.width == 0 || self.height == 0 || src.width == 0 || src.height == 0 {
+            return;
+        }
+        let dx0 = i64::from(dst_x).max(0);
+        let dy0 = i64::from(dst_y).max(0);
+        let dx1 = (i64::from(dst_x) + i64::from(src.width)).min(i64::from(self.width));
+        let dy1 = (i64::from(dst_y) + i64::from(src.height)).min(i64::from(self.height));
+        if dx1 <= dx0 || dy1 <= dy0 {
+            return;
+        }
+
+        let sx0 = (dx0 - i64::from(dst_x)) as usize;
+        let sy0 = (dy0 - i64::from(dst_y)) as usize;
+        let copy_w = (dx1 - dx0) as usize;
+        let copy_h = (dy1 - dy0) as usize;
+        let dst_x0 = dx0 as usize;
+        let dst_y0 = dy0 as usize;
+
+        let src_stride = (src.width as usize) * 4;
+        let dst_stride = (self.width as usize) * 4;
+
+        for row in 0..copy_h {
+            let src_row = &src.data[(sy0 + row) * src_stride + sx0 * 4..];
+            let dst_row = &mut self.data[(dst_y0 + row) * dst_stride + dst_x0 * 4..];
+            for col in 0..copy_w {
+                let s = &src_row[col * 4..col * 4 + 4];
+                let d = &mut dst_row[col * 4..col * 4 + 4];
+                let sa = s[3];
+                if sa == 0 {
+                    continue;
+                }
+                if sa == 255 || d[3] == 0 {
+                    d.copy_from_slice(s);
+                    continue;
+                }
+                let sa_f = sa as f32 / 255.0;
+                let da_f = d[3] as f32 / 255.0;
+                let inv_sa = 1.0 - sa_f;
+                let out_a = sa_f + da_f * inv_sa;
+                let inv_out_a = 1.0 / out_a;
+                let da_term = da_f * inv_sa;
+                for ch in 0..3 {
+                    let c = (s[ch] as f32 * sa_f + d[ch] as f32 * da_term) * inv_out_a;
+                    d[ch] = c.round().clamp(0.0, 255.0) as u8;
+                }
+                d[3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+}
+
+fn checked_rgba_len(width: u32, height: u32) -> Result<usize, ImageError> {
+    if width == 0 || height == 0 {
+        return Err(ImageError::InvalidDimensions { width, height });
+    }
+    (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or(ImageError::InvalidDimensions { width, height })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn geometry_and_color_helpers() {
+        let p1 = PointF::new(1.0, 2.0);
+        let p2 = p1.offset(3.0, 4.0);
+        assert_eq!(p2, PointF::new(4.0, 6.0));
+        assert!((p1.distance_to(p2) - 5.0).abs() < 1e-5);
+
+        let r1 = RectI::from_ltrb(10, 20, 50, 80);
+        assert_eq!(r1.width, 40);
+        assert_eq!(r1.height, 60);
+        assert!(r1.contains_point(PointI::new(10, 20)));
+        assert!(!r1.contains_point(PointI::new(50, 80)));
+        assert_eq!(
+            r1.intersect(RectI::new(30, 50, 40, 50)),
+            Some(RectI::new(30, 50, 20, 30))
+        );
+        assert_eq!(r1.intersect(RectI::new(100, 100, 10, 10)), None);
+        assert_eq!(r1.inset(5, 10), RectI::new(15, 30, 30, 40));
+
+        let rf = RectF::from_points(PointF::new(10.2, 20.8), PointF::new(2.5, 5.1));
+        assert_eq!(rf.integral(), RectI::from_ltrb(2, 5, 11, 21));
+        assert_eq!(rf.corners()[0], PointF::new(rf.min_x(), rf.min_y()));
+        assert_eq!(rf.corners()[2], PointF::new(rf.max_x(), rf.max_y()));
+
+        assert_eq!(RgbaColor::rgb(255, 10, 0).to_hex(), "#FF0A00");
+        assert!(RgbaColor::WHITE.is_light());
+        assert!(!RgbaColor::BLACK.is_light());
+        assert!(!RgbaColor::rgb(255, 0, 0).is_light());
+        assert_eq!(RgbaColor::WHITE.with_alpha(0.5).a, 128);
+    }
+
+    #[test]
+    fn bgra_round_trip_and_validation() {
+        let mut img = RgbaImage::solid(2, 2, RgbaColor::BLACK);
+        img.set_pixel(0, 0, RgbaColor::rgba(10, 20, 30, 255));
+        img.set_pixel(1, 0, RgbaColor::rgba(40, 50, 60, 128));
+        img.set_pixel(0, 1, RgbaColor::rgba(70, 80, 90, 64));
+        img.set_pixel(1, 1, RgbaColor::rgba(100, 110, 120, 0));
+
+        let bgra = img.to_bgra_top_down();
+        assert_eq!(&bgra[0..4], &[30, 20, 10, 255]);
+        assert_eq!(&bgra[4..8], &[60, 50, 40, 128]);
+
+        let round_trip = RgbaImage::from_bgra_top_down(2, 2, &bgra).unwrap();
+        assert_eq!(round_trip, img);
+
+        assert_eq!(
+            RgbaImage::from_bgra_top_down(0, 2, &[]),
+            Err(ImageError::InvalidDimensions {
+                width: 0,
+                height: 2
+            })
+        );
+        assert_eq!(
+            RgbaImage::from_bgra_top_down(2, 2, &[0; 8]),
+            Err(ImageError::BufferSizeMismatch {
+                expected: 16,
+                actual: 8
+            })
+        );
+    }
+
+    #[test]
+    fn pixel_and_crop_clamping_zero_panics() {
+        let mut img = RgbaImage::solid(4, 3, RgbaColor::BLACK);
+        for y in 0..3 {
+            for x in 0..4 {
+                img.set_pixel(
+                    x,
+                    y,
+                    RgbaColor::rgba((x * 10) as u8, (y * 20) as u8, 99, 255),
+                );
+            }
+        }
+        // Out-of-bounds set/get never panics.
+        img.set_pixel(4, 0, RgbaColor::WHITE);
+        img.set_pixel(0, 3, RgbaColor::WHITE);
+        assert_eq!(img.pixel(4, 0), None);
+        assert_eq!(img.pixel(0, 3), None);
+
+        // Partial out-of-bounds crop clamps cleanly.
+        let cropped = img.crop(RectI::new(-2, -1, 4, 3)).unwrap();
+        assert_eq!(cropped.size(), SizeU::new(2, 2));
+        assert_eq!(cropped.pixel(0, 0), img.pixel(0, 0));
+        assert_eq!(cropped.pixel(1, 1), img.pixel(1, 1));
+
+        // Crop extending past bottom-right clamps cleanly.
+        let br = img.crop(RectI::new(2, 1, 10, 10)).unwrap();
+        assert_eq!(br.size(), SizeU::new(2, 2));
+        assert_eq!(br.pixel(0, 0), img.pixel(2, 1));
+        assert_eq!(br.pixel(1, 1), img.pixel(3, 2));
+
+        // Disjoint / empty / zero-size crops return None.
+        assert_eq!(img.crop(RectI::new(4, 0, 2, 2)), None);
+        assert_eq!(img.crop(RectI::new(-5, -5, 2, 2)), None);
+        assert_eq!(img.crop(RectI::new(1, 1, 0, 2)), None);
+        assert_eq!(img.crop(RectI::new(1, 1, -3, 2)), None);
+        let empty = RgbaImage::solid(0, 0, RgbaColor::BLACK);
+        assert_eq!(empty.crop(RectI::new(0, 0, 1, 1)), None);
+    }
+
+    #[test]
+    fn resize_bilinear_accuracy_and_edges() {
+        let solid = RgbaImage::solid(10, 8, RgbaColor::rgba(123, 45, 67, 255));
+        let half = solid.resize_bilinear(5, 4).unwrap();
+        assert_eq!(half.size(), SizeU::new(5, 4));
+        assert_eq!(half.pixel(2, 2), Some(RgbaColor::rgba(123, 45, 67, 255)));
+
+        let same = solid.resize_bilinear(10, 8).unwrap();
+        assert_eq!(same, solid);
+
+        // 2x1 black-white horizontal pair resized to 1x1 averages to ~128.
+        let mut bw = RgbaImage::solid(2, 1, RgbaColor::BLACK);
+        bw.set_pixel(1, 0, RgbaColor::WHITE);
+        let avg = bw.resize_bilinear(1, 1).unwrap();
+        let px = avg.pixel(0, 0).unwrap();
+        assert!((px.r as i32 - 128).abs() <= 1);
+        assert_eq!(px.a, 255);
+
+        // Transparent black next to opaque red shouldn't darken red channel.
+        let mut edge = RgbaImage::solid(2, 1, RgbaColor::TRANSPARENT);
+        edge.set_pixel(1, 0, RgbaColor::rgb(255, 0, 0));
+        let blended = edge.resize_bilinear(1, 1).unwrap();
+        let bpx = blended.pixel(0, 0).unwrap();
+        assert_eq!(bpx.r, 255);
+        assert_eq!(bpx.g, 0);
+        assert_eq!(bpx.b, 0);
+        assert!((bpx.a as i32 - 128).abs() <= 1);
+
+        assert_eq!(solid.resize_bilinear(0, 5), None);
+        assert_eq!(solid.resize_bilinear(5, 0), None);
+        assert_eq!(
+            RgbaImage::solid(0, 0, RgbaColor::BLACK).resize_bilinear(4, 4),
+            None
+        );
+    }
+
+    #[test]
+    fn blit_alpha_blending_and_clamping() {
+        let mut dst = RgbaImage::solid(4, 4, RgbaColor::rgb(0, 0, 200));
+        let mut src = RgbaImage::solid(2, 2, RgbaColor::TRANSPARENT);
+        src.set_pixel(0, 0, RgbaColor::rgb(200, 0, 0)); // opaque red
+        src.set_pixel(1, 0, RgbaColor::rgba(200, 0, 0, 128)); // ~50% red over blue
+        src.set_pixel(0, 1, RgbaColor::TRANSPARENT); // unchanged
+        src.set_pixel(1, 1, RgbaColor::rgba(0, 255, 0, 255)); // opaque green
+
+        dst.blit(&src, 1, 1);
+
+        assert_eq!(dst.pixel(1, 1), Some(RgbaColor::rgb(200, 0, 0)));
+        let mid = dst.pixel(2, 1).unwrap();
+        assert!((mid.r as i32 - 100).abs() <= 1);
+        assert_eq!(mid.g, 0);
+        assert!((mid.b as i32 - 100).abs() <= 1);
+        assert_eq!(mid.a, 255);
+        assert_eq!(dst.pixel(1, 2), Some(RgbaColor::rgb(0, 0, 200)));
+        assert_eq!(dst.pixel(2, 2), Some(RgbaColor::rgb(0, 255, 0)));
+
+        // Negative offset clamping & out-of-bounds never panics.
+        let marker = RgbaImage::solid(3, 3, RgbaColor::WHITE);
+        dst.blit(&marker, -2, -2);
+        assert_eq!(dst.pixel(0, 0), Some(RgbaColor::WHITE));
+        assert_eq!(dst.pixel(1, 0), Some(RgbaColor::rgb(0, 0, 200)));
+
+        dst.blit(&marker, 100, 100);
+        dst.blit(&marker, -100, -100);
+        dst.blit(&RgbaImage::solid(0, 0, RgbaColor::WHITE), 0, 0);
     }
 }

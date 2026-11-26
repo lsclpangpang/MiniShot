@@ -15,6 +15,6 @@ pub use settings::{
     DoneAction, ExportAction, ImageFormat, KeyCombo, Modifiers, ScrollMode, Settings, SettingsError,
 };
 pub use stitch::{
-    GrayFrame, OffsetEstimate, OffsetEstimator, StitchConfig, StitchPipeline, StitchStepResult,
-    Stitcher, StickyRegionDetector, StickyRegions,
+    GrayFrame, OffsetEstimate, OffsetEstimator, StickyRegionDetector, StickyRegions, StitchConfig,
+    StitchPipeline, StitchStepResult, Stitcher,
 };
