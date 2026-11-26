@@ -1,0 +1,13 @@
+[package]
+name = "minishot-win-platform"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+minishot-canvas = { workspace = true }
+minishot-core = { workspace = true }
+thiserror = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true }

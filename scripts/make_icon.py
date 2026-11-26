@@ -1,5 +1,5 @@
 """生成 App 图标：蓝色圆角方块 + 白色取景框 + 中间的选区。
-用法: python3 scripts/make_icon.py  → Resources/AppIcon.png (1024) 与 AppIcon.icns
+用法: python3 scripts/make_icon.py  → Resources/AppIcon.png (1024)、AppIcon.icns 与 AppIcon.ico
 """
 from pathlib import Path
 from PIL import Image, ImageDraw
@@ -47,7 +47,12 @@ def main():
     OUT.mkdir(parents=True, exist_ok=True)
     out.save(OUT / "AppIcon.png")
     out.save(OUT / "AppIcon.icns", sizes=[(16, 16), (32, 32), (64, 64), (128, 128), (256, 256), (512, 512), (1024, 1024)])
-    print("已生成", OUT / "AppIcon.png", OUT / "AppIcon.icns")
+    out.save(
+        OUT / "AppIcon.ico",
+        format="ICO",
+        sizes=[(16, 16), (24, 24), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)],
+    )
+    print("已生成", OUT / "AppIcon.png", OUT / "AppIcon.icns", OUT / "AppIcon.ico")
 
 
 def sorted_box(x0, y0, x1, y1):

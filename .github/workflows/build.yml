@@ -32,16 +32,77 @@ jobs:
           name: MiniShot
           path: build/MiniShot.zip
 
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: windows
+
+      - name: Run tests
+        run: cargo test --manifest-path windows/Cargo.toml --workspace
+
+      - name: Run clippy
+        run: cargo clippy --manifest-path windows/Cargo.toml --workspace --all-targets -- -D warnings
+
+      - name: Build MiniShot.exe
+        run: cargo build --manifest-path windows/Cargo.toml --release --bin MiniShot
+
+      - name: Package MiniShot-Windows.zip
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path build | Out-Null
+          Compress-Archive -Path windows/target/release/MiniShot.exe -DestinationPath build/MiniShot-Windows.zip -Force
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MiniShot-Windows
+          path: build/MiniShot-Windows.zip
+
+  release:
+    needs: [build, build-windows]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download macOS artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: MiniShot
+          path: build
+
+      - name: Download Windows artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: MiniShot-Windows
+          path: build
+
       - name: Publish release
-        if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: build/MiniShot.zip
+          fail_on_unmatched_files: true
+          files: |
+            build/MiniShot.zip
+            build/MiniShot-Windows.zip
           body: |
-            下载 MiniShot.zip，解压后把 MiniShot.app 拖进“应用程序”。
+            ### macOS
+            下载 `MiniShot.zip`，解压后把 `MiniShot.app` 拖进“应用程序”。
 
             第一次打开前在终端运行一次（App 没有经过苹果公证）：
             ```
             xattr -cr /Applications/MiniShot.app
             ```
             然后打开 App，按提示授予“屏幕录制”权限后重新打开。
+
+            ### Windows
+            下载 `MiniShot-Windows.zip`，解压后直接运行 `MiniShot.exe`（单文件便携版，最小化至系统托盘运行）。

@@ -1,0 +1,22 @@
+[package]
+name = "minishot-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "MiniShot"
+path = "src/main.rs"
+
+[dependencies]
+minishot-canvas = { workspace = true }
+minishot-core = { workspace = true }
+minishot-win-platform = { workspace = true }
+thiserror = { workspace = true }
+tiny-skia = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true }
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = { workspace = true }

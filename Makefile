@@ -18,7 +18,15 @@ install: app
 icon:
 	python3 scripts/make_icon.py
 
+# Windows Rust 交叉类型检查（在 macOS 上检查 Win32 目标）
+win-check:
+	cargo check --manifest-path windows/Cargo.toml --workspace --target x86_64-pc-windows-msvc
+
+# Windows Rust 单元测试（运行主机侧跨平台 crate 测试）
+win-test:
+	cargo test --manifest-path windows/Cargo.toml --workspace
+
 clean:
 	rm -rf build .build
 
-.PHONY: all app test install icon clean
+.PHONY: all app test install icon win-check win-test clean

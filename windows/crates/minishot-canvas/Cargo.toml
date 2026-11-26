@@ -1,0 +1,10 @@
+[package]
+name = "minishot-canvas"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+minishot-core = { workspace = true }
+thiserror = { workspace = true }
+tiny-skia = { workspace = true }
