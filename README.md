@@ -38,7 +38,7 @@
 
 ### macOS
 
-1. 在 [Releases](../../releases) 页面下载 `MiniShot.zip`（或在 Actions 每次构建的 Artifacts 里下载）
+1. 在 [Releases](../../releases) 页面下载 `MiniShot-macOS.zip`（或在 Actions 的 `MiniShot-macOS` Artifact 中下载）
 2. 解压，把 `MiniShot.app` 拖进「应用程序」
 3. App 没有经过苹果公证，第一次打开前在终端运行：
    ```sh
@@ -85,7 +85,7 @@ make win-test   # 运行 windows/ 工作区单元测试
 make win-check  # 针对 x86_64-pc-windows-msvc 执行交叉类型检查
 ```
 
-每次合并或推送到 `main` 会自动构建、测试并打包更新 [Releases (`latest`)](../../releases/tag/latest) 中的 `MiniShot.zip` 与 `MiniShot-Windows.zip`；推送 `v*` 标签（如 `git tag v0.1.0 && git push --tags`）会发布对应的正式版本 Release。
+每次合并或推送到 `main` 会自动构建、测试并打包更新 [Releases (`latest`)](../../releases/tag/latest) 中的 `MiniShot-macOS.zip` 与 `MiniShot-Windows.zip`；推送 `v*` 标签（如 `git tag v0.1.0 && git push --tags`）会发布对应的正式版本 Release。
 
 ## 代码结构
 

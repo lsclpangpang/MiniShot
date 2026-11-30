@@ -1,5 +1,5 @@
 #!/bin/sh
-# 编译并打包成可直接运行的 MiniShot.app 和 MiniShot.zip
+# 编译并打包成可直接运行的 MiniShot.app 和 MiniShot-macOS.zip
 set -e
 cd "$(dirname "$0")"
 
@@ -47,5 +47,5 @@ PLIST
 codesign --force --sign - "$APP"
 codesign --verify --deep --strict "$APP"
 
-ditto -c -k --sequesterRsrc --keepParent "$APP" build/MiniShot.zip
-echo "已生成 $APP 和 build/MiniShot.zip"
+ditto -c -k --sequesterRsrc --keepParent "$APP" build/MiniShot-macOS.zip
+echo "已生成 $APP 和 build/MiniShot-macOS.zip"
