@@ -6,7 +6,7 @@ use minishot_canvas::OverlayKey;
 use minishot_core::stitch::{
     StitchStepResult, AUTO_MAX_FAILURES, AUTO_MAX_STALLS, AUTO_STEP_FRACTION,
 };
-use minishot_core::{RectI, SizeF};
+use minishot_core::{PointF, RectI, SizeF};
 
 /// Standard Win32 `WHEEL_DELTA` (120 units per mouse wheel detent).
 pub const WIN32_WHEEL_DELTA: f32 = 120.0;
@@ -465,9 +465,122 @@ pub fn compute_settings_layout(scale: f32) -> SettingsLayoutPx {
     }
 }
 
+/// Reliable DIP-scaled double-click detector complementing Win32 `WM_LBUTTONDBLCLK`.
+///
+/// On HiDPI Windows laptops/touchpads (150%–200% scaling), Win32's default `SM_CXDOUBLECLK`
+/// tolerance is only 4 physical pixels (`±2 px` = `±1 DIP`), causing slight finger drift between
+/// rapid clicks to arrive as two `WM_LBUTTONDOWN` events. This detector recognizes both native
+/// `WM_LBUTTONDBLCLK` and rapid same-target clicks within `GetDoubleClickTime()` and 6 DIPs,
+/// while cancelling whenever a real drag (`>= 4 DIP`), toolbar click, right-click, or key occurs.
+#[derive(Debug, Default, Clone)]
+pub struct DoubleClickDetector {
+    last: Option<(u32, usize, PointF)>,
+}
+
+impl DoubleClickDetector {
+    pub const MAX_DISTANCE_DIP: f32 = 6.0;
+
+    pub const fn new() -> Self {
+        Self { last: None }
+    }
+
+    pub fn cancel(&mut self) {
+        self.last = None;
+    }
+
+    pub fn on_button_down(
+        &mut self,
+        is_os_dblclk: bool,
+        msg_time_ms: u32,
+        dblclk_time_ms: u32,
+        target_id: usize,
+        pt_dip: PointF,
+    ) -> u32 {
+        let max_dt = if dblclk_time_ms > 0 {
+            dblclk_time_ms
+        } else {
+            500
+        };
+        if let Some((prev_t, prev_id, prev_pt)) = self.last {
+            let dt = msg_time_ms.wrapping_sub(prev_t);
+            if prev_id == target_id
+                && prev_pt.distance_to(pt_dip) <= Self::MAX_DISTANCE_DIP
+                && (is_os_dblclk || dt <= max_dt)
+            {
+                self.last = None;
+                return 2;
+            }
+        }
+        self.last = Some((msg_time_ms, target_id, pt_dip));
+        1
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn double_click_detector_handles_hidpi_drift_drag_cancel_and_timeout() {
+        let mut d = DoubleClickDetector::new();
+
+        // Two rapid clicks 4 DIP apart within 500ms -> detected as double-click (click_count == 2).
+        assert_eq!(
+            d.on_button_down(false, 1000, 500, 0, PointF::new(100.0, 100.0)),
+            1
+        );
+        assert_eq!(
+            d.on_button_down(false, 1250, 500, 0, PointF::new(104.0, 100.0)),
+            2
+        );
+        // Third click starts fresh as click 1 (no chain-firing).
+        assert_eq!(
+            d.on_button_down(false, 1350, 500, 0, PointF::new(104.0, 100.0)),
+            1
+        );
+
+        // Native WM_LBUTTONDBLCLK pairs with matching armed Click 1 and resets state.
+        assert_eq!(
+            d.on_button_down(true, 1450, 500, 0, PointF::new(104.0, 100.0)),
+            2
+        );
+        assert_eq!(
+            d.on_button_down(false, 1500, 500, 0, PointF::new(104.0, 100.0)),
+            1
+        );
+
+        // Exceeding timeout on plain WM_LBUTTONDOWN -> click 1.
+        assert_eq!(
+            d.on_button_down(false, 2100, 500, 0, PointF::new(104.0, 100.0)),
+            1
+        );
+
+        // Exceeding distance (> 6 DIP) -> click 1, EVEN when OS sends WM_LBUTTONDBLCLK
+        // (e.g. after scrolling shifted the canvas coordinate under the same client point).
+        assert_eq!(
+            d.on_button_down(true, 2200, 500, 0, PointF::new(120.0, 100.0)),
+            1
+        );
+
+        // Different monitor target -> click 1.
+        assert_eq!(
+            d.on_button_down(false, 2300, 500, 1, PointF::new(120.0, 100.0)),
+            1
+        );
+
+        // Cancelling (after drag, toolbar collapse, scroll, or key) must reject even a native
+        // WM_LBUTTONDBLCLK from Win32 CS_DBLCLKS!
+        d.cancel();
+        assert_eq!(
+            d.on_button_down(true, 2350, 500, 1, PointF::new(120.0, 100.0)),
+            1
+        );
+        d.cancel();
+        assert_eq!(
+            d.on_button_down(false, 2400, 500, 1, PointF::new(120.0, 100.0)),
+            1
+        );
+    }
 
     #[test]
     fn rgba_to_bgra_swizzles_channels() {

@@ -426,6 +426,16 @@ impl OverlayState {
             if self.active_monitor == Some(monitor_index) {
                 if let (Some(sel), Some(canvas)) = (self.selection, self.canvas.as_mut()) {
                     let cp = PointF::new(local_pt.x - sel.x, local_pt.y - sel.y);
+                    if click_count >= 2
+                        && sel.contains(local_pt)
+                        && canvas.try_double_click_confirm(cp, text)
+                    {
+                        return if self.mode == OverlayMode::Scroll {
+                            self.start_scroll()
+                        } else {
+                            self.confirm(ExportAction::Done, text)
+                        };
+                    }
                     if canvas.is_editing_text() || sel.contains(local_pt) {
                         if canvas.mouse_down(cp, click_count, text) {
                             return OverlayCommand::Redraw;

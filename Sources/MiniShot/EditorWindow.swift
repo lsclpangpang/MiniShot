@@ -33,6 +33,7 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, Toolba
         toolbar.delegate = self
         toolbar.onResize = { [weak contentView] in contentView?.needsLayout = true }
         canvas.keyHost = contentView
+        canvas.onDoubleClickConfirm = { [weak self] in self?.finish(.done) }
 
         contentView.toolbar = toolbar
         contentView.scrollView = scrollView

@@ -7,12 +7,20 @@ final class CanvasView: NSView, NSTextViewDelegate {
     private(set) var annotations: [Annotation] = []
 
     var tool: Tool? {
-        didSet { if tool != oldValue { commitText() } }
+        didSet {
+            if tool != oldValue {
+                lastSingleClickDot = nil
+                armedDoubleClickPoint = nil
+                commitText()
+            }
+        }
     }
     var color: NSColor = .systemRed
     var size = 1
     var redactBrush = false
     weak var keyHost: NSResponder?
+    /// 画布内双击完成回调（编辑文字、双击已有文字、文字/序号单点工具时不触发）
+    var onDoubleClickConfirm: (() -> Void)?
 
     private(set) var selected: Annotation? {
         didSet { needsDisplay = true }
@@ -29,6 +37,10 @@ final class CanvasView: NSView, NSTextViewDelegate {
     private var pendingSnapshot: [Annotation]?
     private var undoStack: [[Annotation]] = []
     private var redoStack: [[Annotation]] = []
+    /// 单击画笔/荧光笔/涂抹打码产生的单点标注；若紧接着双击完成则自动回滚，避免导出多出一个点
+    private var lastSingleClickDot: (annotation: Annotation, point: CGPoint)?
+    /// 仅当 Click 1 实际落在画布内且未被拖动、切换工具、滚动画布或提交文字打断时，才允许 Click 2 触发双击完成
+    private var armedDoubleClickPoint: CGPoint?
 
     private var textView: NSTextView?
     private var editingText: TextAnnotation?
@@ -95,20 +107,68 @@ final class CanvasView: NSView, NSTextViewDelegate {
 
     // MARK: - 鼠标
 
+    private func singleClickDotPoint(for annotation: Annotation) -> CGPoint? {
+        let pts: [CGPoint]
+        if let pen = annotation as? PenAnnotation {
+            pts = pen.points
+        } else if let redaction = annotation as? RedactionAnnotation, let p = redaction.points {
+            pts = p
+        } else {
+            return nil
+        }
+        guard let first = pts.first else { return nil }
+        return pts.allSatisfy({ hypot($0.x - first.x, $0.y - first.y) < 4 }) ? first : nil
+    }
+
     override func mouseDown(with event: NSEvent) {
         let p = convert(event.locationInWindow, from: nil)
         if textView != nil {
+            lastSingleClickDot = nil
+            armedDoubleClickPoint = nil
             commitText()
             return
         }
+        if event.clickCount >= 2 {
+            let armed = armedDoubleClickPoint
+            armedDoubleClickPoint = nil
+            if let confirm = onDoubleClickConfirm,
+               let armed,
+               hypot(armed.x - p.x, armed.y - p.y) <= 8,
+               tool != .text, tool != .counter {
+                let topHit = Renderer.ordered(annotations).reversed().first { !$0.hidden && $0.hitTest(p) }
+                if let t = topHit as? TextAnnotation {
+                    lastSingleClickDot = nil
+                    selected = t
+                    beginEditing(t, isNew: false)
+                    return
+                }
+                if let dot = lastSingleClickDot,
+                   hypot(dot.point.x - p.x, dot.point.y - p.y) <= 8,
+                   annotations.last === dot.annotation {
+                    annotations.removeLast()
+                    _ = undoStack.popLast()
+                    if selected === dot.annotation {
+                        selected = nil
+                    }
+                }
+                lastSingleClickDot = nil
+                drag = .none
+                pendingSnapshot = nil
+                confirm()
+                return
+            }
+        } else {
+            armedDoubleClickPoint = p
+        }
+        lastSingleClickDot = nil
         if let s = selected, let i = s.handles.firstIndex(where: { hypot($0.x - p.x, $0.y - p.y) <= 7 }) {
             pendingSnapshot = snapshot()
             drag = .handle(i)
             return
         }
-        if let hit = annotations.reversed().first(where: { $0.hitTest(p) }) {
+        if let hit = Renderer.ordered(annotations).reversed().first(where: { !$0.hidden && $0.hitTest(p) }) {
             selected = hit
-            if event.clickCount == 2, let t = hit as? TextAnnotation {
+            if event.clickCount >= 2, let t = hit as? TextAnnotation {
                 beginEditing(t, isNew: false)
                 return
             }
@@ -137,6 +197,7 @@ final class CanvasView: NSView, NSTextViewDelegate {
             let t = TextAnnotation(origin: .zero, text: "", color: color, size: size)
             let lineHeight = NSLayoutManager().defaultLineHeight(for: t.font)
             t.origin = CGPoint(x: p.x, y: p.y + lineHeight / 2)
+            armedDoubleClickPoint = nil
             beginEditing(t, isNew: true)
             return
         }
@@ -153,6 +214,9 @@ final class CanvasView: NSView, NSTextViewDelegate {
 
     override func mouseDragged(with event: NSEvent) {
         let p = convert(event.locationInWindow, from: nil)
+        if let armed = armedDoubleClickPoint, hypot(p.x - armed.x, p.y - armed.y) >= 4 {
+            armedDoubleClickPoint = nil
+        }
         let shift = event.modifierFlags.contains(.shift)
         switch drag {
         case .create(let a):
@@ -178,12 +242,18 @@ final class CanvasView: NSView, NSTextViewDelegate {
     }
 
     override func mouseUp(with event: NSEvent) {
+        lastSingleClickDot = nil
         if case .create(let a) = drag {
             if a.isTrivial {
                 annotations.removeAll { $0 === a }
                 _ = undoStack.popLast()
-            } else if !(a is PenAnnotation) {
-                selected = a
+            } else {
+                if let dotPoint = singleClickDotPoint(for: a) {
+                    lastSingleClickDot = (a, dotPoint)
+                }
+                if !(a is PenAnnotation) {
+                    selected = a
+                }
             }
         }
         drag = .none
@@ -211,6 +281,8 @@ final class CanvasView: NSView, NSTextViewDelegate {
     @discardableResult
     func deleteSelected() -> Bool {
         guard let s = selected else { return false }
+        lastSingleClickDot = nil
+        armedDoubleClickPoint = nil
         pushUndo(snapshot())
         annotations.removeAll { $0 === s }
         selected = nil
@@ -227,6 +299,8 @@ final class CanvasView: NSView, NSTextViewDelegate {
     @discardableResult
     func nudgeSelected(dx: CGFloat, dy: CGFloat) -> Bool {
         guard let s = selected else { return false }
+        lastSingleClickDot = nil
+        armedDoubleClickPoint = nil
         pushUndo(snapshot())
         s.move(by: CGVector(dx: dx, dy: dy))
         needsDisplay = true
@@ -234,6 +308,8 @@ final class CanvasView: NSView, NSTextViewDelegate {
     }
 
     func undo() {
+        lastSingleClickDot = nil
+        armedDoubleClickPoint = nil
         commitText()
         guard let previous = undoStack.popLast() else { return }
         redoStack.append(annotations)
@@ -242,6 +318,8 @@ final class CanvasView: NSView, NSTextViewDelegate {
     }
 
     func redo() {
+        lastSingleClickDot = nil
+        armedDoubleClickPoint = nil
         commitText()
         guard let next = redoStack.popLast() else { return }
         undoStack.append(annotations)
@@ -251,6 +329,8 @@ final class CanvasView: NSView, NSTextViewDelegate {
 
     /// 工具栏改了颜色或粗细：作用到正在输入的文字或选中的标注上
     func applyStyle() {
+        lastSingleClickDot = nil
+        armedDoubleClickPoint = nil
         if let t = editingText, let tv = textView {
             t.color = color
             t.size = size
@@ -347,6 +427,8 @@ final class CanvasView: NSView, NSTextViewDelegate {
 
     func commitText() {
         guard let tv = textView, let t = editingText else { return }
+        lastSingleClickDot = nil
+        armedDoubleClickPoint = nil
         let text = tv.string
         textView = nil
         editingText = nil

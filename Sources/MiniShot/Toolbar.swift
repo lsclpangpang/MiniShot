@@ -66,6 +66,12 @@ final class Toolbar: NSView {
         addCursorRect(bounds, cursor: .arrow)
     }
 
+    // 吞掉工具栏空白处和分割线上的点击，避免事件冒泡到选区视图误触发双击完成或框选
+    override func mouseDown(with event: NSEvent) {}
+    override func mouseDragged(with event: NSEvent) {}
+    override func mouseUp(with event: NSEvent) {}
+    override func rightMouseDown(with event: NSEvent) {}
+
     // MARK: - 构建
 
     private func build() {

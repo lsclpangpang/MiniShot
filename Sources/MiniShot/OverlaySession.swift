@@ -156,6 +156,10 @@ final class OverlaySession: ToolbarDelegate {
 
     func mouseDown(_ i: Int, _ p: CGPoint, clickCount: Int) {
         mouse = (i, p)
+        // 工具栏区域绝不触发选区/双击完成
+        if let t = toolbar, !t.isHidden, t.superview === views[i], t.frame.contains(p) {
+            return
+        }
         switch phase {
         case .idle:
             beginCreate(i, p)
@@ -435,6 +439,10 @@ final class OverlaySession: ToolbarDelegate {
         let c = CanvasView(content: CanvasContent(image: image, scale: screens[i].scale))
         c.setFrameOrigin(rect.origin)
         c.keyHost = views[i]
+        c.onDoubleClickConfirm = { [weak self] in
+            guard let self else { return }
+            if self.mode == .scroll { self.startScroll() } else { self.confirm(.done) }
+        }
         if let t = toolbar {
             c.color = t.color
             c.size = t.size

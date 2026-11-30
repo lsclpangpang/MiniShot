@@ -24,16 +24,17 @@ use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, HDC, PAINTSTRUCT};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetFocus, GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_CONTROL, VK_SHIFT,
+    GetDoubleClickTime, GetFocus, GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_CONTROL,
+    VK_SHIFT,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW,
-    LoadCursorW, RegisterClassExW, SetCursor, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
-    ShowWindow, CS_DBLCLKS, EN_CHANGE, GWLP_USERDATA, HCURSOR, HTCLIENT, HWND_TOPMOST, IDC_ARROW,
-    IDC_CROSS, IDC_HAND, IDC_IBEAM, IDC_SIZEALL, MB_OK, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_SHOW,
-    WM_CAPTURECHANGED, WM_COMMAND, WM_CTLCOLOREDIT, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCDESTROY, WM_PAINT, WM_RBUTTONDOWN,
-    WM_SETCURSOR, WNDCLASSEXW, WS_EX_TOPMOST, WS_POPUP,
+    BringWindowToTop, CreateWindowExW, DefWindowProcW, DestroyWindow, GetMessageTime,
+    GetWindowLongPtrW, LoadCursorW, RegisterClassExW, SetCursor, SetForegroundWindow,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, CS_DBLCLKS, EN_CHANGE, GWLP_USERDATA, HCURSOR,
+    HTCLIENT, HWND_TOPMOST, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_IBEAM, IDC_SIZEALL, MB_OK,
+    SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_SHOW, WM_CAPTURECHANGED, WM_COMMAND, WM_CTLCOLOREDIT,
+    WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_NCDESTROY, WM_PAINT, WM_RBUTTONDOWN, WM_SETCURSOR, WNDCLASSEXW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 const MK_SHIFT_FLAG: usize = 0x0004;
@@ -43,7 +44,7 @@ extern "system" {
     fn MessageBeep(u_type: u32) -> i32;
 }
 
-use crate::common::vk_to_overlay_key;
+use crate::common::{vk_to_overlay_key, DoubleClickDetector};
 use crate::dib::DibSurface;
 use crate::inline_edit::{
     apply_ctlcolor, InlineTextEditor, WM_INLINE_EDIT_COMMIT, WM_INLINE_EDIT_REPAINT_BG,
@@ -111,6 +112,8 @@ struct OverlaySessionInner {
     on_finish: Option<Box<dyn FnOnce(OverlayOutcome)>>,
     finished: bool,
     left_down: bool,
+    drag_origin: Option<PointF>,
+    dbl_click: DoubleClickDetector,
     current_cursor: OverlayCursor,
     cursors: CursorCache,
 }
@@ -172,6 +175,8 @@ impl OverlayHost {
             on_finish: Some(on_finish),
             finished: false,
             left_down: false,
+            drag_origin: None,
+            dbl_click: DoubleClickDetector::new(),
             current_cursor: OverlayCursor::Crosshair,
             cursors: CursorCache::load(),
         }));
@@ -705,6 +710,11 @@ unsafe extern "system" fn overlay_wnd_proc(
                 let should_focus =
                     matches!(inner.state.phase(), OverlayPhase::Idle) && !inner.left_down;
                 let cmd = if inner.left_down {
+                    if let Some(origin) = inner.drag_origin {
+                        if origin.distance_to(local_pt) >= 4.0 {
+                            inner.dbl_click.cancel();
+                        }
+                    }
                     let shift = (wparam & MK_SHIFT_FLAG) != 0
                         || (GetKeyState(VK_SHIFT as i32) as u16 & 0x8000) != 0;
                     inner.state.mouse_drag(monitor_index, local_pt, shift)
@@ -730,35 +740,62 @@ unsafe extern "system" fn overlay_wnd_proc(
             0
         }
         WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
-            let click_count = if msg == WM_LBUTTONDBLCLK { 2 } else { 1 };
             let (x_px, y_px) = decode_lparam_point(lparam);
             if GetFocus() != hwnd {
                 SetFocus(hwnd);
             }
-            if click_count == 1 {
-                SetCapture(hwnd);
-            }
-            let (cmd, hcursor) = {
+            let (cmd, hcursor, should_capture) = {
                 let mut inner = session.borrow_mut();
                 if inner.finished || monitor_index >= inner.windows.len() {
                     return 0;
                 }
                 inner.sync_edit_text_to_canvas();
-                if click_count == 1 {
-                    inner.left_down = true;
-                }
                 let scale = inner.windows[monitor_index].scale;
                 let local_pt = PointF::new(x_px as f32 / scale, y_px as f32 / scale);
+                let on_toolbar = inner.state.active_monitor() == Some(monitor_index)
+                    && inner
+                        .state
+                        .toolbar_layout()
+                        .is_some_and(|l| l.bounds().contains(local_pt));
+                let was_editing_text = inner.state.is_editing_text();
+                let click_count = if on_toolbar || was_editing_text {
+                    inner.dbl_click.cancel();
+                    if msg == WM_LBUTTONDBLCLK {
+                        2
+                    } else {
+                        1
+                    }
+                } else {
+                    inner.dbl_click.on_button_down(
+                        msg == WM_LBUTTONDBLCLK,
+                        GetMessageTime() as u32,
+                        GetDoubleClickTime(),
+                        monitor_index,
+                        local_pt,
+                    )
+                };
                 let OverlaySessionInner {
                     state,
                     text_rasterizer,
                     ..
                 } = &mut *inner;
                 let cmd = state.mouse_down(monitor_index, local_pt, click_count, text_rasterizer);
-                let cursor = state.cursor_for(monitor_index, local_pt);
+                let should_capture =
+                    !matches!(cmd, OverlayCommand::Finished(_)) && !state.is_editing_text();
+                if should_capture {
+                    inner.left_down = true;
+                    inner.drag_origin = Some(local_pt);
+                } else {
+                    inner.left_down = false;
+                    inner.drag_origin = None;
+                }
+                let cursor = inner.state.cursor_for(monitor_index, local_pt);
                 inner.current_cursor = cursor;
-                (cmd, inner.cursors.get(cursor))
+                (cmd, inner.cursors.get(cursor), should_capture)
             };
+            if should_capture {
+                SetCapture(hwnd);
+            }
             SetCursor(hcursor);
             execute_command(&session, cmd);
             // Synchronize inline text editor after click (strictly outside RefCell borrow).
@@ -776,6 +813,7 @@ unsafe extern "system" fn overlay_wnd_proc(
                 let mut inner = session.borrow_mut();
                 let prev = inner.left_down;
                 inner.left_down = false;
+                inner.drag_origin = None;
                 prev
             };
             if was_down {
@@ -800,6 +838,7 @@ unsafe extern "system" fn overlay_wnd_proc(
         WM_CAPTURECHANGED => {
             if let Ok(mut inner) = session.try_borrow_mut() {
                 inner.left_down = false;
+                inner.drag_origin = None;
             }
             0
         }
@@ -810,6 +849,7 @@ unsafe extern "system" fn overlay_wnd_proc(
                 if inner.finished || monitor_index >= inner.windows.len() {
                     return 0;
                 }
+                inner.dbl_click.cancel();
                 inner.sync_edit_text_to_canvas();
                 let scale = inner.windows[monitor_index].scale;
                 let local_pt = PointF::new(x_px as f32 / scale, y_px as f32 / scale);
@@ -836,6 +876,7 @@ unsafe extern "system" fn overlay_wnd_proc(
                     if inner.finished || inner.state.is_editing_text() {
                         return 0;
                     }
+                    inner.dbl_click.cancel();
                     let OverlaySessionInner {
                         state,
                         text_rasterizer,

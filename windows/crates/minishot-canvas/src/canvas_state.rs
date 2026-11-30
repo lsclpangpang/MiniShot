@@ -49,7 +49,30 @@ pub struct CanvasState {
     undo_stack: Vec<Vec<Annotation>>,
     redo_stack: Vec<Vec<Annotation>>,
     drag: DragState,
+    /// Tracks a single-click (non-dragged) Pen / Highlighter / brush-redaction dot from Click 1
+    /// so double-click-to-complete automatically rolls it back before export.
+    last_single_click_dot: Option<(AnnotationId, PointF)>,
+    /// Prevents a double-click whose Click 1 just committed an active inline text edit from
+    /// immediately completing the screenshot on Click 2.
+    suppress_next_double_click: bool,
     next_id: u64,
+}
+
+fn single_click_dot_center(ann: &Annotation) -> Option<PointF> {
+    let pts = match &ann.kind {
+        AnnotationKind::Pen { points, .. } => points.as_slice(),
+        AnnotationKind::Redaction {
+            points: Some(points),
+            ..
+        } => points.as_slice(),
+        _ => return None,
+    };
+    let first = *pts.first()?;
+    if pts.iter().all(|p| p.distance_to(first) < 4.0) {
+        Some(first)
+    } else {
+        None
+    }
 }
 
 impl CanvasState {
@@ -68,6 +91,8 @@ impl CanvasState {
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             drag: DragState::None,
+            last_single_click_dot: None,
+            suppress_next_double_click: false,
             next_id: 1,
         }
     }
@@ -118,6 +143,8 @@ impl CanvasState {
 
     pub fn set_tool(&mut self, tool: Option<Tool>) {
         if self.tool != tool {
+            self.last_single_click_dot = None;
+            self.suppress_next_double_click = false;
             let _ = self.commit_text();
             self.tool = tool;
         }
@@ -130,6 +157,7 @@ impl CanvasState {
         size: SizeLevel,
         redaction_mode: RedactionMode,
     ) {
+        self.last_single_click_dot = None;
         self.color = color;
         self.size = size;
         self.redaction_mode = redaction_mode;
@@ -161,12 +189,63 @@ impl CanvasState {
         }
     }
 
+    /// Checks whether a double-click at canvas-local point `p` should complete/confirm capture
+    /// instead of being handled as canvas editing.
+    ///
+    /// Returns `false` when:
+    /// - an inline text editor is active (or was just committed by Click 1 of this double-click),
+    /// - the active tool is a single-click placement tool (`Tool::Text` or `Tool::Counter`), or
+    /// - the topmost hit annotation at `p` is an existing `Text` annotation (preserving
+    ///   double-click-to-re-edit text).
+    ///
+    /// When returning `true`, any stray single-point `Pen`/`Highlighter`/brush-redaction dot left
+    /// by Click 1 of the same double-click (within 8 DIP) is rolled back automatically.
+    pub fn try_double_click_confirm(&mut self, p: PointF, text: &dyn TextRasterizer) -> bool {
+        if self.editing_text.is_some() {
+            return false;
+        }
+        if self.suppress_next_double_click {
+            self.suppress_next_double_click = false;
+            return false;
+        }
+        if matches!(self.tool, Some(Tool::Text | Tool::Counter)) {
+            return false;
+        }
+        let scale = self.content.scale();
+        let hits_text = Renderer::ordered(&self.annotations)
+            .into_iter()
+            .rev()
+            .find(|a| !a.hidden && a.hit_test_at_scale(p, text, scale))
+            .is_some_and(|a| matches!(a.kind, AnnotationKind::Text { .. }));
+        if hits_text {
+            return false;
+        }
+
+        if let Some((dot_id, dot_pt)) = self.last_single_click_dot.take() {
+            if dot_pt.distance_to(p) <= 8.0
+                && self.annotations.last().is_some_and(|a| a.id == dot_id)
+            {
+                self.annotations.pop();
+                let _ = self.undo_stack.pop();
+                if self.selected == Some(dot_id) {
+                    self.selected = None;
+                }
+            }
+        }
+        self.drag = DragState::None;
+        self.pending_snapshot = None;
+        true
+    }
+
     /// Returns `true` if state changed and a redraw is needed.
     pub fn mouse_down(&mut self, p: PointF, click_count: u32, text: &dyn TextRasterizer) -> bool {
+        self.last_single_click_dot = None;
         if self.editing_text.is_some() {
             self.commit_text();
+            self.suppress_next_double_click = click_count == 1;
             return true;
         }
+        self.suppress_next_double_click = false;
 
         // 1. Check resize handles on the currently selected annotation first (7px hit radius).
         if let Some(sel_id) = self.selected {
@@ -478,14 +557,20 @@ impl CanvasState {
     pub fn mouse_up(&mut self, _p: PointF) -> bool {
         let prev = std::mem::replace(&mut self.drag, DragState::None);
         self.pending_snapshot = None;
+        self.last_single_click_dot = None;
         match prev {
             DragState::Create(id) => {
                 if let Some(idx) = self.annotations.iter().position(|a| a.id == id) {
                     if self.annotations[idx].is_trivial() {
                         self.annotations.remove(idx);
                         let _ = self.undo_stack.pop();
-                    } else if !matches!(self.annotations[idx].kind, AnnotationKind::Pen { .. }) {
-                        self.selected = Some(id);
+                    } else {
+                        if let Some(dot_pt) = single_click_dot_center(&self.annotations[idx]) {
+                            self.last_single_click_dot = Some((id, dot_pt));
+                        }
+                        if !matches!(self.annotations[idx].kind, AnnotationKind::Pen { .. }) {
+                            self.selected = Some(id);
+                        }
                     }
                 }
                 true
@@ -518,6 +603,7 @@ impl CanvasState {
         let Some(edit) = self.editing_text.take() else {
             return false;
         };
+        self.last_single_click_dot = None;
         let before = self.text_snapshot.take().unwrap_or_default();
 
         if edit.text.trim().is_empty() {
@@ -564,6 +650,7 @@ impl CanvasState {
         let Some(edit) = self.editing_text.take() else {
             return false;
         };
+        self.last_single_click_dot = None;
         self.text_snapshot = None;
         if !edit.is_new {
             if let Some(id) = edit.annotation_id {
@@ -579,6 +666,7 @@ impl CanvasState {
         let Some(sel_id) = self.selected.take() else {
             return false;
         };
+        self.last_single_click_dot = None;
         let snap = self.snapshot();
         self.push_undo(snap);
         self.annotations.retain(|a| a.id != sel_id);
@@ -598,6 +686,7 @@ impl CanvasState {
         let Some(sel_id) = self.selected else {
             return false;
         };
+        self.last_single_click_dot = None;
         let snap = self.snapshot();
         self.push_undo(snap);
         if let Some(ann) = self.annotations.iter_mut().find(|a| a.id == sel_id) {
@@ -609,6 +698,7 @@ impl CanvasState {
     }
 
     pub fn undo(&mut self) -> bool {
+        self.last_single_click_dot = None;
         let _ = self.commit_text();
         let Some(previous) = self.undo_stack.pop() else {
             return false;
@@ -620,6 +710,7 @@ impl CanvasState {
     }
 
     pub fn redo(&mut self) -> bool {
+        self.last_single_click_dot = None;
         let _ = self.commit_text();
         let Some(next) = self.redo_stack.pop() else {
             return false;

@@ -1616,3 +1616,245 @@ fn redaction_patch_cache_and_large_radius_blur_stay_consistent() {
         );
     }
 }
+
+// ===========================================================================
+// 10. Double-Click-to-Complete (Selected, Scroll, Toolbar Guard & Locked Modes)
+// ===========================================================================
+
+#[test]
+fn double_click_in_selected_completes_normal_and_scroll_but_ignores_outside_and_toolbar() {
+    let text = FallbackTextRasterizer;
+
+    // 1. Normal mode: double-clicking outside selection or on toolbar does NOT complete;
+    //    double-clicking inside selection completes with ExportAction::Done.
+    let mon = make_monitor(0, RectI::new(0, 0, 800, 600), 1.0, RgbaColor::WHITE);
+    let mut normal = OverlayState::new(OverlayMode::Normal, vec![mon], vec![]);
+    normal.mouse_down(0, PointF::new(100.0, 100.0), 1, &text);
+    normal.mouse_drag(0, PointF::new(500.0, 400.0), false);
+    normal.mouse_up(0, PointF::new(500.0, 400.0));
+    assert_eq!(normal.phase(), OverlayPhase::Selected);
+
+    // Double-click on toolbar Undo button must NOT complete capture.
+    let tb = normal.toolbar_layout().unwrap().clone();
+    let undo_btn = tb
+        .items
+        .iter()
+        .find(|i| i.kind == ToolbarItemKind::Action(ToolbarAction::Undo))
+        .unwrap();
+    let undo_pt = PointF::new(
+        tb.origin.x + undo_btn.rect.mid_x(),
+        tb.origin.y + undo_btn.rect.mid_y(),
+    );
+    assert!(!matches!(
+        normal.mouse_down(0, undo_pt, 2, &text),
+        OverlayCommand::Finished(_)
+    ));
+    assert_eq!(normal.phase(), OverlayPhase::Selected);
+
+    // Double-click outside selection starts a new Creating drag rather than completing.
+    assert!(matches!(
+        normal.mouse_down(0, PointF::new(20.0, 20.0), 2, &text),
+        OverlayCommand::Redraw
+    ));
+    assert!(matches!(normal.phase(), OverlayPhase::Creating { .. }));
+
+    // Re-create selection and double-click inside -> completes with ExportAction::Done.
+    normal.mouse_drag(0, PointF::new(420.0, 320.0), false);
+    normal.mouse_up(0, PointF::new(420.0, 320.0));
+    assert_eq!(normal.phase(), OverlayPhase::Selected);
+    match normal.mouse_down(0, PointF::new(200.0, 200.0), 2, &text) {
+        OverlayCommand::Finished(OverlayOutcome::Image {
+            action: ExportAction::Done,
+            ..
+        }) => {}
+        other => panic!("expected Image(Done) on double-click inside Selected, got {other:?}"),
+    }
+
+    // 2. Scroll mode: double-clicking inside selection starts scrolling capture.
+    let mon2 = make_monitor(0, RectI::new(0, 0, 800, 600), 1.0, RgbaColor::WHITE);
+    let mut scroll = OverlayState::new(OverlayMode::Scroll, vec![mon2], vec![]);
+    scroll.mouse_down(0, PointF::new(100.0, 100.0), 1, &text);
+    scroll.mouse_drag(0, PointF::new(400.0, 400.0), false);
+    scroll.mouse_up(0, PointF::new(400.0, 400.0));
+    assert_eq!(scroll.phase(), OverlayPhase::Selected);
+    match scroll.mouse_down(0, PointF::new(250.0, 250.0), 2, &text) {
+        OverlayCommand::Finished(OverlayOutcome::Scroll { .. }) => {}
+        other => panic!("expected Scroll outcome on double-click in Scroll mode, got {other:?}"),
+    }
+}
+
+#[test]
+fn double_click_in_locked_phase_completes_cleanly_while_preserving_text_and_counter() {
+    let text = FallbackTextRasterizer;
+    let click_tool = |ov: &mut OverlayState, tool: Tool| {
+        let tb = ov.toolbar_layout().unwrap().clone();
+        let btn = *tb
+            .items
+            .iter()
+            .find(|i| i.kind == ToolbarItemKind::Tool(tool))
+            .unwrap();
+        let cmd = ov.mouse_down(
+            0,
+            PointF::new(
+                tb.origin.x + btn.rect.mid_x(),
+                tb.origin.y + btn.rect.mid_y(),
+            ),
+            1,
+            &text,
+        );
+        assert!(!matches!(cmd, OverlayCommand::Finished(_)));
+    };
+
+    // 1. Locked with Counter tool: rapid double-click places counters and NEVER finishes.
+    let mon = make_monitor(0, RectI::new(0, 0, 800, 600), 1.0, RgbaColor::WHITE);
+    let mut ov = OverlayState::new(OverlayMode::Normal, vec![mon], vec![]);
+    ov.mouse_down(0, PointF::new(50.0, 50.0), 1, &text);
+    ov.mouse_drag(0, PointF::new(550.0, 450.0), false);
+    ov.mouse_up(0, PointF::new(550.0, 450.0));
+    click_tool(&mut ov, Tool::Counter);
+    assert_eq!(ov.phase(), OverlayPhase::Locked);
+
+    assert!(!matches!(
+        ov.mouse_down(0, PointF::new(120.0, 120.0), 1, &text),
+        OverlayCommand::Finished(_)
+    ));
+    ov.mouse_up(0, PointF::new(120.0, 120.0));
+    assert!(!matches!(
+        ov.mouse_down(0, PointF::new(160.0, 120.0), 2, &text),
+        OverlayCommand::Finished(_)
+    ));
+    ov.mouse_up(0, PointF::new(160.0, 120.0));
+    assert_eq!(ov.phase(), OverlayPhase::Locked);
+    assert_eq!(ov.canvas().unwrap().annotations().len(), 2);
+
+    // 2. Add a Text annotation, switch to Rect tool, and double-click the Text annotation ->
+    //    MUST re-edit the Text annotation instead of finishing!
+    click_tool(&mut ov, Tool::Text);
+    ov.mouse_down(0, PointF::new(200.0, 200.0), 1, &text);
+    assert!(ov.is_editing_text());
+    // Double-click while inline text editor is active commits text and does NOT finish.
+    assert!(!matches!(
+        ov.mouse_down(0, PointF::new(400.0, 300.0), 2, &text),
+        OverlayCommand::Finished(_)
+    ));
+    assert!(!ov.is_editing_text());
+
+    // Place a real non-empty text annotation.
+    ov.mouse_down(0, PointF::new(200.0, 200.0), 1, &text);
+    ov.canvas_mut()
+        .unwrap()
+        .update_editing_text("Hello".to_string());
+    assert!(ov.canvas_mut().unwrap().commit_text());
+
+    // Switch to Rect tool and double-click directly on the Text annotation -> re-edits text!
+    click_tool(&mut ov, Tool::Rect);
+    let sel = ov.selection().unwrap();
+    let text_ann = ov
+        .canvas()
+        .unwrap()
+        .annotations()
+        .iter()
+        .find(|a| matches!(a.kind, AnnotationKind::Text { .. }))
+        .unwrap()
+        .clone();
+    let tb = text_ann.bounds(&text);
+    let text_center = PointF::new(sel.x + tb.mid_x(), sel.y + tb.mid_y());
+    ov.mouse_down(0, text_center, 1, &text);
+    ov.mouse_up(0, text_center);
+    assert!(!matches!(
+        ov.mouse_down(0, text_center, 2, &text),
+        OverlayCommand::Finished(_)
+    ));
+    assert!(
+        ov.is_editing_text(),
+        "double-clicking existing Text annotation must re-edit it instead of finishing"
+    );
+    // Single-click outside text box commits text; immediate Click 2 right after must NOT finish.
+    ov.mouse_down(0, PointF::new(450.0, 350.0), 1, &text);
+    ov.mouse_up(0, PointF::new(450.0, 350.0));
+    assert!(!ov.is_editing_text());
+    assert!(!matches!(
+        ov.mouse_down(0, PointF::new(450.0, 350.0), 2, &text),
+        OverlayCommand::Finished(_)
+    ));
+    ov.mouse_up(0, PointF::new(450.0, 350.0));
+
+    // Double-click outside selection while Locked must NOT finish.
+    assert!(!matches!(
+        ov.mouse_down(0, PointF::new(10.0, 10.0), 2, &text),
+        OverlayCommand::Finished(_)
+    ));
+
+    // 3. Draw a real Rect, then simulate Click 1 (trivial <3px) + Release + Click 2 inside selection ->
+    //    finishes cleanly with zero leaked trivial annotation!
+    let count_before = ov.canvas().unwrap().annotations().len();
+    ov.mouse_down(0, PointF::new(300.0, 220.0), 1, &text);
+    ov.mouse_drag(0, PointF::new(380.0, 290.0), false);
+    ov.mouse_up(0, PointF::new(380.0, 290.0));
+    assert_eq!(ov.canvas().unwrap().annotations().len(), count_before + 1);
+
+    ov.mouse_down(0, PointF::new(420.0, 320.0), 1, &text);
+    ov.mouse_up(0, PointF::new(420.0, 320.0));
+    assert_eq!(ov.canvas().unwrap().annotations().len(), count_before + 1);
+    match ov.mouse_down(0, PointF::new(420.0, 320.0), 2, &text) {
+        OverlayCommand::Finished(OverlayOutcome::Image {
+            action: ExportAction::Done,
+            ..
+        }) => {}
+        other => panic!("expected Image(Done) on double-click in Locked(Rect), got {other:?}"),
+    }
+
+    // 4. Locked with Pen tool: Click 1 leaves a single-point dot; Click 2 rolls that stray dot
+    //    back automatically so the exported image has zero stray dot!
+    let mon2 = make_monitor(0, RectI::new(0, 0, 400, 300), 1.0, RgbaColor::WHITE);
+    let mut pen_ov = OverlayState::new(OverlayMode::Normal, vec![mon2], vec![]);
+    pen_ov.mouse_down(0, PointF::new(40.0, 40.0), 1, &text);
+    pen_ov.mouse_drag(0, PointF::new(340.0, 240.0), false);
+    pen_ov.mouse_up(0, PointF::new(340.0, 240.0));
+    click_tool(&mut pen_ov, Tool::Pen);
+
+    // Click 1 + slight 1px jiggle + Release at (150, 150) creates a stray dot.
+    pen_ov.mouse_down(0, PointF::new(150.0, 150.0), 1, &text);
+    pen_ov.mouse_drag(0, PointF::new(151.0, 150.0), false);
+    pen_ov.mouse_up(0, PointF::new(151.0, 150.0));
+    assert_eq!(pen_ov.canvas().unwrap().annotations().len(), 1);
+
+    // Click 2 at (152, 150) rolls back the stray dot and exports a pure white image!
+    match pen_ov.mouse_down(0, PointF::new(152.0, 150.0), 2, &text) {
+        OverlayCommand::Finished(OverlayOutcome::Image {
+            image,
+            action: ExportAction::Done,
+            ..
+        }) => {
+            assert!(
+                pen_ov.canvas().unwrap().annotations().is_empty(),
+                "stray Click-1 Pen dot should have been rolled back before export"
+            );
+            assert_eq!(
+                image.pixel(110, 110),
+                Some(RgbaColor::WHITE),
+                "exported image should not contain a stray Click-1 Pen dot"
+            );
+        }
+        other => panic!("expected Image(Done) on double-click in Locked(Pen), got {other:?}"),
+    }
+
+    // 5. Locked with NO active tool (toggled off): double-clicking inside selection completes!
+    let mon3 = make_monitor(0, RectI::new(0, 0, 400, 300), 1.0, RgbaColor::WHITE);
+    let mut no_tool_ov = OverlayState::new(OverlayMode::Normal, vec![mon3], vec![]);
+    no_tool_ov.mouse_down(0, PointF::new(40.0, 40.0), 1, &text);
+    no_tool_ov.mouse_drag(0, PointF::new(340.0, 240.0), false);
+    no_tool_ov.mouse_up(0, PointF::new(340.0, 240.0));
+    click_tool(&mut no_tool_ov, Tool::Rect); // lock
+    click_tool(&mut no_tool_ov, Tool::Rect); // toggle off -> tool == None, still Locked
+    assert_eq!(no_tool_ov.phase(), OverlayPhase::Locked);
+    assert_eq!(no_tool_ov.canvas().unwrap().tool(), None);
+
+    match no_tool_ov.mouse_down(0, PointF::new(150.0, 150.0), 2, &text) {
+        OverlayCommand::Finished(OverlayOutcome::Image {
+            action: ExportAction::Done,
+            ..
+        }) => {}
+        other => panic!("expected Image(Done) on double-click in Locked(None), got {other:?}"),
+    }
+}

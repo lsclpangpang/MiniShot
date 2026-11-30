@@ -23,11 +23,11 @@ use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::SetScrollInfo;
 use windows_sys::Win32::UI::HiDpi::AdjustWindowRectExForDpi;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN,
-    VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_UP,
+    GetDoubleClickTime, GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_BACK, VK_CONTROL,
+    VK_DELETE, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_UP,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetScrollInfo,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetMessageTime, GetScrollInfo,
     GetWindowLongPtrW, LoadCursorW, PostMessageW, RegisterClassExW, SetCursor, SetForegroundWindow,
     SetWindowLongPtrW, SetWindowPos, ShowWindow, CS_DBLCLKS, EN_CHANGE, GWLP_USERDATA, HTCLIENT,
     IDC_ARROW, IDC_CROSS, IDC_IBEAM, MINMAXINFO, SB_BOTTOM, SB_HORZ, SB_LINEDOWN, SB_LINELEFT,
@@ -44,7 +44,7 @@ const MK_SHIFT_FLAG: usize = 0x0004;
 
 use crate::common::{
     clamp_scroll_offset, compute_editor_initial_client_dip, compute_editor_viewport_and_scroll,
-    dip_to_px,
+    dip_to_px, DoubleClickDetector,
 };
 use crate::dib::DibSurface;
 use crate::inline_edit::{
@@ -74,7 +74,10 @@ struct EditorInner {
     pixmap: Option<Pixmap>,
     surface: Option<DibSurface>,
     dirty: bool,
+    closing: bool,
     dragging_canvas: bool,
+    drag_origin: Option<PointF>,
+    dbl_click: DoubleClickDetector,
     inline_edit: Option<InlineTextEditor>,
     edit_color: Rc<Cell<Option<AnnotationColor>>>,
     on_export: Box<dyn Fn(RgbaImage, f32, ExportAction)>,
@@ -198,7 +201,10 @@ impl EditorWindowHost {
             pixmap: None,
             surface: None,
             dirty: true,
+            closing: false,
             dragging_canvas: false,
+            drag_origin: None,
+            dbl_click: DoubleClickDetector::new(),
             inline_edit: None,
             edit_color: Rc::clone(&edit_color),
             on_export,
@@ -565,11 +571,19 @@ fn commit_inline_text_if_active(inner_rc: &Rc<RefCell<EditorInner>>) -> bool {
 }
 
 fn export_and_close(inner_rc: &Rc<RefCell<EditorInner>>, action: ExportAction) {
-    let (edit_to_destroy, edit_color) = {
+    let (already_closing, edit_to_destroy, edit_color) = {
         let mut st = inner_rc.borrow_mut();
-        st.sync_edit_text_to_canvas();
-        (st.inline_edit.take(), Rc::clone(&st.edit_color))
+        if st.closing {
+            (true, None, Rc::clone(&st.edit_color))
+        } else {
+            st.closing = true;
+            st.sync_edit_text_to_canvas();
+            (false, st.inline_edit.take(), Rc::clone(&st.edit_color))
+        }
     };
+    if already_closing {
+        return;
+    }
     if let Some(edit) = edit_to_destroy {
         edit.destroy();
     }
@@ -721,6 +735,7 @@ unsafe extern "system" fn editor_wnd_proc(
 
             let scrolled = {
                 let mut st = inner_rc.borrow_mut();
+                st.dbl_click.cancel();
                 let line = dip_to_px(40.0, st.window_scale, 32);
                 let page = st.viewport_height_px();
                 let (_, img_h) = st.content_size_px();
@@ -761,6 +776,7 @@ unsafe extern "system" fn editor_wnd_proc(
 
             let scrolled = {
                 let mut st = inner_rc.borrow_mut();
+                st.dbl_click.cancel();
                 let line = dip_to_px(40.0, st.window_scale, 32);
                 let page = st.client_w_px;
                 let (img_w, _) = st.content_size_px();
@@ -795,6 +811,7 @@ unsafe extern "system" fn editor_wnd_proc(
             let shift = (wparam & MK_SHIFT_FLAG) != 0;
             let scrolled = {
                 let mut st = inner_rc.borrow_mut();
+                st.dbl_click.cancel();
                 let step = dip_to_px(96.0, st.window_scale, 64);
                 let offset = -(delta * step) / 120;
                 if shift {
@@ -836,6 +853,7 @@ unsafe extern "system" fn editor_wnd_proc(
             let delta = (((wparam >> 16) & 0xFFFF) as u16 as i16) as i32;
             let scrolled = {
                 let mut st = inner_rc.borrow_mut();
+                st.dbl_click.cancel();
                 let step = dip_to_px(96.0, st.window_scale, 64);
                 let offset = (delta * step) / 120;
                 let (img_w, _) = st.content_size_px();
@@ -897,7 +915,6 @@ unsafe extern "system" fn editor_wnd_proc(
             0
         }
         WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
-            let click_count = if msg == WM_LBUTTONDBLCLK { 2 } else { 1 };
             let (x_px, y_px) = decode_lparam_point(lparam);
             SetFocus(hwnd);
 
@@ -911,6 +928,7 @@ unsafe extern "system" fn editor_wnd_proc(
                 let mut st = inner_rc.borrow_mut();
                 st.sync_edit_text_to_canvas();
                 if y_px < st.toolbar_bar_height_px() {
+                    st.dbl_click.cancel();
                     let host_dip =
                         PointF::new(x_px as f32 / st.window_scale, y_px as f32 / st.window_scale);
                     if let Some(kind) = st.toolbar_layout.hit_test(host_dip).map(|i| i.kind) {
@@ -939,20 +957,60 @@ unsafe extern "system" fn editor_wnd_proc(
                     }
                 } else {
                     let canvas_pt = st.client_px_to_canvas_dip(x_px, y_px);
-                    let EditorInner {
-                        canvas,
-                        text_rasterizer,
-                        ..
-                    } = &mut *st;
-                    let changed = canvas.mouse_down(canvas_pt, click_count, text_rasterizer);
-                    let capture = click_count == 1 && !st.canvas.is_editing_text();
-                    if capture {
-                        st.dragging_canvas = true;
+                    let was_editing_text = st.canvas.is_editing_text();
+                    let click_count = if was_editing_text {
+                        st.dbl_click.cancel();
+                        if msg == WM_LBUTTONDBLCLK {
+                            2
+                        } else {
+                            1
+                        }
+                    } else {
+                        st.dbl_click.on_button_down(
+                            msg == WM_LBUTTONDBLCLK,
+                            GetMessageTime() as u32,
+                            GetDoubleClickTime(),
+                            0,
+                            canvas_pt,
+                        )
+                    };
+                    let sz = st.canvas.content().logical_size();
+                    let inside_image =
+                        RectF::new(0.0, 0.0, sz.width, sz.height).contains(canvas_pt);
+                    let confirmed = {
+                        let EditorInner {
+                            canvas,
+                            text_rasterizer,
+                            ..
+                        } = &mut *st;
+                        click_count >= 2
+                            && inside_image
+                            && canvas.try_double_click_confirm(canvas_pt, text_rasterizer)
+                    };
+                    if confirmed {
+                        st.dragging_canvas = false;
+                        st.drag_origin = None;
+                        (Some(ToolbarAction::Done), false, false, false, false)
+                    } else {
+                        let EditorInner {
+                            canvas,
+                            text_rasterizer,
+                            ..
+                        } = &mut *st;
+                        let changed = canvas.mouse_down(canvas_pt, click_count, text_rasterizer);
+                        let capture = !st.canvas.is_editing_text();
+                        if capture {
+                            st.dragging_canvas = true;
+                            st.drag_origin = Some(canvas_pt);
+                        } else {
+                            st.dragging_canvas = false;
+                            st.drag_origin = None;
+                        }
+                        if changed {
+                            st.dirty = true;
+                        }
+                        (None, false, true, changed, capture)
                     }
-                    if changed {
-                        st.dirty = true;
-                    }
-                    (None, false, true, changed, capture)
                 }
             };
 
@@ -1017,6 +1075,11 @@ unsafe extern "system" fn editor_wnd_proc(
                     let shift = (wparam & MK_SHIFT_FLAG) != 0
                         || (GetKeyState(VK_SHIFT as i32) as u16 & 0x8000) != 0;
                     let canvas_pt = st.client_px_to_canvas_dip(x_px, y_px);
+                    if let Some(origin) = st.drag_origin {
+                        if origin.distance_to(canvas_pt) >= 4.0 {
+                            st.dbl_click.cancel();
+                        }
+                    }
                     if st.canvas.mouse_move(canvas_pt, shift) {
                         Some(st.mark_dirty())
                     } else {
@@ -1037,6 +1100,7 @@ unsafe extern "system" fn editor_wnd_proc(
                 let mut st = inner_rc.borrow_mut();
                 let prev = st.dragging_canvas;
                 st.dragging_canvas = false;
+                st.drag_origin = None;
                 let dirty = if prev {
                     let canvas_pt = st.client_px_to_canvas_dip(x_px, y_px);
                     if st.canvas.mouse_up(canvas_pt) {
@@ -1060,12 +1124,17 @@ unsafe extern "system" fn editor_wnd_proc(
         WM_CAPTURECHANGED => {
             if let Ok(mut st) = inner_rc.try_borrow_mut() {
                 st.dragging_canvas = false;
+                st.drag_origin = None;
             }
             0
         }
         WM_KEYDOWN => {
-            if inner_rc.borrow().canvas.is_editing_text() {
-                return 0;
+            {
+                let mut st = inner_rc.borrow_mut();
+                if st.canvas.is_editing_text() {
+                    return 0;
+                }
+                st.dbl_click.cancel();
             }
             let vk = wparam as u16;
             let ctrl = (GetKeyState(VK_CONTROL as i32) as u16 & 0x8000) != 0;
