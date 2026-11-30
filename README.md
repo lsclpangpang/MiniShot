@@ -85,7 +85,7 @@ make win-test   # 运行 windows/ 工作区单元测试
 make win-check  # 针对 x86_64-pc-windows-msvc 执行交叉类型检查
 ```
 
-推送到 `main` 会自动构建 macOS 与 Windows 版本；推送 `v*` 标签（如 `git tag v0.1.0 && git push --tags`）会发布包含 `MiniShot.zip` 与 `MiniShot-Windows.zip` 的 Release。
+每次合并或推送到 `main` 会自动构建、测试并打包更新 [Releases (`latest`)](../../releases/tag/latest) 中的 `MiniShot.zip` 与 `MiniShot-Windows.zip`；推送 `v*` 标签（如 `git tag v0.1.0 && git push --tags`）会发布对应的正式版本 Release。
 
 ## 代码结构
 

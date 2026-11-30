@@ -5,10 +5,20 @@ on:
     branches: [main]
     tags: ['v*']
   pull_request:
+    branches: [main]
   workflow_dispatch:
+    inputs:
+      publish_release:
+        description: 'Publish/update rolling GitHub Release (when run on main)'
+        type: boolean
+        default: true
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   build:
@@ -31,6 +41,7 @@ jobs:
         with:
           name: MiniShot
           path: build/MiniShot.zip
+          retention-days: 14
 
   build-windows:
     runs-on: windows-latest
@@ -46,6 +57,9 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: windows
+
+      - name: Check formatting
+        run: cargo fmt --manifest-path windows/Cargo.toml --all --check
 
       - name: Run tests
         run: cargo test --manifest-path windows/Cargo.toml --workspace
@@ -67,14 +81,23 @@ jobs:
         with:
           name: MiniShot-Windows
           path: build/MiniShot-Windows.zip
+          retention-days: 14
 
   release:
     needs: [build, build-windows]
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: >-
+      startsWith(github.ref, 'refs/tags/v') ||
+      (github.ref == 'refs/heads/main' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.publish_release != false)))
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
+      - name: Checkout (for main rolling release)
+        if: github.ref == 'refs/heads/main'
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
       - name: Download macOS artifact
         uses: actions/download-artifact@v4
         with:
@@ -87,9 +110,56 @@ jobs:
           name: MiniShot-Windows
           path: build
 
-      - name: Publish release
+      - name: Update latest tag and prepare release notes
+        if: github.ref == 'refs/heads/main'
+        run: |
+          test -f build/MiniShot.zip
+          test -f build/MiniShot-Windows.zip
+
+          git tag -f latest "$GITHUB_SHA"
+          git push -f origin refs/tags/latest:refs/tags/latest
+
+          SHORT_SHA="$(git rev-parse --short=7 "$GITHUB_SHA")"
+          COMMIT_SUBJECT="$(git log -1 --pretty=%s "$GITHUB_SHA")"
+
+          {
+            printf '由 `main` 分支自动打包：[%s](%s/%s/commit/%s) — %s\n\n' \
+              "$SHORT_SHA" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_SHA" "$COMMIT_SUBJECT"
+            cat <<'EOF'
+          ### macOS
+          下载 `MiniShot.zip`，解压后把 `MiniShot.app` 拖进“应用程序”。
+
+          第一次打开前在终端运行一次（App 没有经过苹果公证）：
+          ```
+          xattr -cr /Applications/MiniShot.app
+          ```
+          然后打开 App，按提示授予“屏幕录制”权限后重新打开。
+
+          ### Windows
+          下载 `MiniShot-Windows.zip`，解压后直接运行 `MiniShot.exe`（单文件便携版，最小化至系统托盘运行）。
+          EOF
+          } > build/release-body.md
+
+      - name: Publish rolling release (main)
+        if: github.ref == 'refs/heads/main'
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: latest
+          name: MiniShot (main latest)
+          make_latest: 'true'
+          overwrite_files: true
+          fail_on_unmatched_files: true
+          body_path: build/release-body.md
+          files: |
+            build/MiniShot.zip
+            build/MiniShot-Windows.zip
+
+      - name: Publish versioned release (tag)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          make_latest: 'true'
+          overwrite_files: true
           fail_on_unmatched_files: true
           files: |
             build/MiniShot.zip
