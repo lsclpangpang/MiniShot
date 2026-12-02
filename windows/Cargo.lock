@@ -234,7 +234,7 @@ checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 
 [[package]]
 name = "minishot-app"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "minishot-canvas",
  "minishot-core",
@@ -247,7 +247,7 @@ dependencies = [
 
 [[package]]
 name = "minishot-canvas"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "minishot-core",
  "thiserror",
@@ -256,7 +256,7 @@ dependencies = [
 
 [[package]]
 name = "minishot-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "jpeg-encoder",
@@ -268,7 +268,7 @@ dependencies = [
 
 [[package]]
 name = "minishot-win-platform"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "minishot-canvas",
  "minishot-core",

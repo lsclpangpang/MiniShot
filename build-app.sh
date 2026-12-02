@@ -12,7 +12,24 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN/MiniShot" "$APP/Contents/MacOS/MiniShot"
 cp Resources/AppIcon.icns "$APP/Contents/Resources/"
 
-VERSION="${VERSION:-0.1.0}"
+if [ -z "${VERSION:-}" ] && [ -f VERSION ]; then
+    VERSION="$(tr -d '[:space:]' < VERSION)"
+fi
+VERSION="${VERSION:-0.2.0}"
+
+if [ "${BUILD_COMMIT+x}" != x ]; then
+    BUILD_COMMIT="$(git rev-parse --short=7 HEAD 2>/dev/null || true)"
+fi
+
+if [ -z "${ARTIFACT_LABEL:-}" ]; then
+    if [ -n "$BUILD_COMMIT" ]; then
+        ARTIFACT_LABEL="v${VERSION}-${BUILD_COMMIT}"
+    else
+        ARTIFACT_LABEL="v${VERSION}"
+    fi
+fi
+
+BUNDLE_VERSION="${BUILD_COMMIT:-$VERSION}"
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -33,7 +50,9 @@ cat > "$APP/Contents/Info.plist" <<PLIST
     <key>CFBundleShortVersionString</key>
     <string>$VERSION</string>
     <key>CFBundleVersion</key>
-    <string>$VERSION</string>
+    <string>$BUNDLE_VERSION</string>
+    <key>MiniShotBuildCommit</key>
+    <string>$BUILD_COMMIT</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
     <!-- 只在菜单栏显示，不出现在 Dock -->
@@ -47,5 +66,6 @@ PLIST
 codesign --force --sign - "$APP"
 codesign --verify --deep --strict "$APP"
 
-ditto -c -k --sequesterRsrc --keepParent "$APP" build/MiniShot-macOS.zip
-echo "已生成 $APP 和 build/MiniShot-macOS.zip"
+ZIP_PATH="build/MiniShot-${ARTIFACT_LABEL}-macOS.zip"
+ditto -c -k --sequesterRsrc --keepParent "$APP" "$ZIP_PATH"
+echo "已生成 $APP 和 $ZIP_PATH"

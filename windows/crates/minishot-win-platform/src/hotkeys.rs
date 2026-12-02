@@ -4,7 +4,7 @@ use minishot_core::{KeyCombo, Modifiers};
 use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN,
-    VK_ESCAPE,
+    VK_RETURN,
 };
 
 use crate::util::modifiers_to_win32_flags;
@@ -12,7 +12,7 @@ use crate::PlatformError;
 
 pub const HOTKEY_ID_CAPTURE: i32 = 1;
 pub const HOTKEY_ID_SCROLL: i32 = 2;
-pub const HOTKEY_ID_SCROLL_ESC: i32 = 90;
+pub const HOTKEY_ID_SCROLL_DONE: i32 = 90;
 
 /// Converts `Modifiers` to Win32 `MOD_* | MOD_NOREPEAT` flags.
 pub fn modifiers_to_win32(modifiers: Modifiers) -> u32 {
@@ -79,14 +79,14 @@ impl HotKeyManager {
         Ok(())
     }
 
-    /// Registers a bare global `Esc` hotkey (typically `HOTKEY_ID_SCROLL_ESC` during scroll capture).
-    pub fn register_escape(&mut self, id: i32) -> Result<(), PlatformError> {
-        let esc = KeyCombo {
-            vk: VK_ESCAPE as u32,
+    /// Registers a bare global `Enter` hotkey (typically `HOTKEY_ID_SCROLL_DONE` during scroll capture).
+    pub fn register_enter(&mut self, id: i32) -> Result<(), PlatformError> {
+        let enter = KeyCombo {
+            vk: VK_RETURN as u32,
             modifiers: Modifiers::NONE,
-            display: "Esc".to_string(),
+            display: "Enter".to_string(),
         };
-        self.register(id, &esc)
+        self.register(id, &enter)
     }
 
     pub fn unregister(&mut self, id: i32) {

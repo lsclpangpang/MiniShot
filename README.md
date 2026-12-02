@@ -27,7 +27,7 @@
 - 手动滚动（默认）：框选区域后自己向下滚动，MiniShot 在后台截取并拼接
 - 自动滚动：自动向下滚到底部（macOS 需要辅助功能权限）
 - 自动识别网页导航栏、聊天输入框这类固定的头部和底部，只保留一份
-- 按 Esc 或点「完成」结束，结果在编辑窗口里打开，可以继续标注、打码
+- 按回车（`↩` / `Enter`）或点「完成」结束，结果在编辑窗口里打开，可以继续标注、打码
 
 **输出**
 - `↩`、双击选区（框选或标注后均可，双击文字仍为重新编辑）或点 ✓：按设置复制到剪贴板、保存到文件，或两者都做
@@ -38,7 +38,7 @@
 
 ### macOS
 
-1. 在 [Releases](../../releases) 页面下载 `MiniShot-macOS.zip`（或在 Actions 的 `MiniShot-macOS` Artifact 中下载）
+1. 在 [Releases](../../releases) 页面下载对应版本的 `MiniShot-v*-macOS.zip`（或在 Actions 的 `MiniShot-macOS` Artifact 中下载）
 2. 解压，把 `MiniShot.app` 拖进「应用程序」
 3. App 没有经过苹果公证，第一次打开前在终端运行：
    ```sh
@@ -51,7 +51,7 @@ App 使用 ad-hoc 签名，**每次更新到新版本后都需要重新授予屏
 
 ### Windows
 
-1. 在 [Releases](../../releases) 页面下载 `MiniShot-Windows.zip`（或在 Actions 的 `MiniShot-Windows` Artifact 中下载）
+1. 在 [Releases](../../releases) 页面下载对应版本的 `MiniShot-v*-Windows.zip`（或在 Actions 的 `MiniShot-Windows` Artifact 中下载）
 2. 解压后直接运行 `MiniShot.exe`（单文件便携版，无需安装额外运行时）
 3. 程序启动后常驻系统托盘，右键托盘图标可截图、长截图、打开设置或退出；支持在设置中开启开机自启与自定义全局快捷键
    - 默认快捷键：`Ctrl+Shift+A`（截图）、`Ctrl+Shift+L`（长截图）
@@ -85,7 +85,7 @@ make win-test   # 运行 windows/ 工作区单元测试
 make win-check  # 针对 x86_64-pc-windows-msvc 执行交叉类型检查
 ```
 
-每次合并或推送到 `main` 会自动构建、测试并打包更新 [Releases (`latest`)](../../releases/tag/latest) 中的 `MiniShot-macOS.zip` 与 `MiniShot-Windows.zip`；推送 `v*` 标签（如 `git tag v0.1.0 && git push --tags`）会发布对应的正式版本 Release。
+每次合并或推送到 `main` 会自动构建、测试并打包刷新 [Releases (`latest`)](../../releases/tag/latest) 中带版本号的 `MiniShot-v*-macOS.zip` 与 `MiniShot-v*-Windows.zip`；推送 `v*` 标签（如 `git tag v0.2.0 && git push --tags`）会发布对应的正式版本 Release。
 
 ## 代码结构
 

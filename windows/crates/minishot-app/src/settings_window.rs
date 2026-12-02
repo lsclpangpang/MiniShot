@@ -1,6 +1,6 @@
-//! Native DPI-scaled Win32 settings window (`Segoe UI`):
-//! interactive global hotkey recorders, done-action dropdown, image format dropdown,
-//! save directory selector (`dialog::pick_folder`), scroll mode dropdown, and Windows startup toggle.
+//! Modern DPI-scaled card-based Windows settings window:
+//! anti-aliased `tiny-skia` Fluent cards, segmented controls, toggle switch, hotkey recorder chips,
+//! ClearType `Microsoft YaHei UI` typography, and live version badge.
 
 use std::cell::RefCell;
 use std::mem::size_of;
@@ -8,84 +8,423 @@ use std::ptr;
 use std::rc::Rc;
 use std::sync::Once;
 
-use minishot_core::{DoneAction, ImageFormat, KeyCombo, Modifiers, ScrollMode, Settings};
+use minishot_core::{
+    DoneAction, ImageFormat, KeyCombo, Modifiers, PointI, RectI, ScrollMode, Settings,
+};
 use minishot_win_platform::autostart::{is_launch_at_login_enabled, set_launch_at_login};
 use minishot_win_platform::dialog::{pick_folder, show_error};
 use minishot_win_platform::dpi::{cursor_position_px, enumerate_monitors};
 use minishot_win_platform::to_wide_null;
+use tiny_skia::Pixmap;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows_sys::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_CAPTION_COLOR};
 use windows_sys::Win32::Graphics::Gdi::{
-    CreateFontW, CreateSolidBrush, DeleteObject, SetBkColor, SetBkMode, SetTextColor,
-    CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, FF_SWISS, FW_NORMAL,
-    FW_SEMIBOLD, HBRUSH, HDC, HFONT, HGDIOBJ, OUT_DEFAULT_PRECIS, TRANSPARENT,
+    BeginPaint, CreateFontW, DeleteObject, DrawTextW, EndPaint, InvalidateRect, SelectObject,
+    SetBkMode, SetTextColor, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
+    DEFAULT_PITCH, DT_CALCRECT, DT_CENTER, DT_LEFT, DT_NOPREFIX, DT_PATH_ELLIPSIS, DT_RIGHT,
+    DT_SINGLELINE, DT_TOP, DT_VCENTER, DT_WORDBREAK, FF_SWISS, FW_NORMAL, FW_SEMIBOLD, HDC, HFONT,
+    HGDIOBJ, OUT_DEFAULT_PRECIS, PAINTSTRUCT, TRANSPARENT,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows_sys::Win32::UI::HiDpi::AdjustWindowRectExForDpi;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, SetFocus, VK_CONTROL, VK_ESCAPE, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+    GetKeyState, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_CONTROL, VK_ESCAPE,
+    VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW, IsWindow, LoadCursorW,
-    RegisterClassExW, SendMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowTextW,
-    ShowWindow, BM_GETCHECK, BM_SETCHECK, BN_CLICKED, BS_AUTOCHECKBOX, BS_PUSHBUTTON,
-    CBN_SELCHANGE, CBS_DROPDOWNLIST, CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL, ES_AUTOHSCROLL,
-    ES_READONLY, GWLP_USERDATA, HMENU, IDC_ARROW, MB_OK, SW_RESTORE, SW_SHOW, WA_INACTIVE,
-    WM_ACTIVATE, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CTLCOLORSTATIC, WM_DESTROY, WM_KEYDOWN,
-    WM_NCDESTROY, WM_SETFONT, WM_SYSCHAR, WM_SYSKEYDOWN, WNDCLASSEXW, WS_BORDER, WS_CAPTION,
-    WS_CHILD, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    RegisterClassExW, SetCursor, SetForegroundWindow, SetWindowLongPtrW, ShowWindow, GWLP_USERDATA,
+    HCURSOR, HTCLIENT, IDC_ARROW, IDC_HAND, MB_OK, SW_RESTORE, SW_SHOW, WA_INACTIVE, WM_ACTIVATE,
+    WM_CHAR, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_NCDESTROY, WM_PAINT, WM_SETCURSOR, WM_SYSCHAR, WM_SYSKEYDOWN, WNDCLASSEXW,
+    WS_CAPTION, WS_OVERLAPPED, WS_SYSMENU,
 };
-
-const SS_LEFT_STYLE: u32 = 0x0000;
 
 #[link(name = "user32")]
 extern "system" {
     fn MessageBeep(u_type: u32) -> i32;
 }
 
-use crate::common::{compute_settings_layout, dip_to_px, is_modifier_vk};
+use crate::common::{app_version_display, dip_to_px, is_modifier_vk};
+use crate::dib::DibSurface;
+use crate::settings_ui::{
+    compute_settings_layout, render_settings_chrome, RecordingSlot, SettingsHitTarget,
+    SettingsLayoutPx, SettingsRenderState,
+};
 use crate::tray::load_window_icon;
 
 const SETTINGS_CLASS_NAME: &str = "MiniShotSettingsWindow";
 static REGISTER_SETTINGS_CLASS: Once = Once::new();
 
-const ID_BTN_CAPTURE_HK: usize = 301;
-const ID_BTN_SCROLL_HK: usize = 302;
-const ID_COMBO_DONE: usize = 303;
-const ID_COMBO_FORMAT: usize = 304;
-const ID_EDIT_SAVE_DIR: usize = 305;
-const ID_BTN_BROWSE: usize = 306;
-const ID_COMBO_SCROLL: usize = 307;
-const ID_CHK_AUTOSTART: usize = 309;
+struct SettingsFonts {
+    title: HFONT,
+    section: HFONT,
+    label: HFONT,
+    control: HFONT,
+    control_bold: HFONT,
+    caption: HFONT,
+    badge: HFONT,
+}
 
-const BST_UNCHECKED: usize = 0;
-const BST_CHECKED: usize = 1;
+impl SettingsFonts {
+    fn create(scale: f32) -> Self {
+        Self {
+            title: create_ui_font(16.5, scale, FW_SEMIBOLD as i32),
+            section: create_ui_font(11.5, scale, FW_SEMIBOLD as i32),
+            label: create_ui_font(13.0, scale, FW_NORMAL as i32),
+            control: create_ui_font(12.0, scale, FW_NORMAL as i32),
+            control_bold: create_ui_font(12.0, scale, FW_SEMIBOLD as i32),
+            caption: create_ui_font(11.0, scale, FW_NORMAL as i32),
+            badge: create_ui_font(11.0, scale, FW_SEMIBOLD as i32),
+        }
+    }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum HotKeySlot {
-    Capture,
-    Scroll,
+    fn destroy(&mut self) {
+        let handles = [
+            &mut self.title,
+            &mut self.section,
+            &mut self.label,
+            &mut self.control,
+            &mut self.control_bold,
+            &mut self.caption,
+            &mut self.badge,
+        ];
+        for h in handles {
+            if !h.is_null() {
+                unsafe {
+                    DeleteObject(*h as HGDIOBJ);
+                }
+                *h = ptr::null_mut();
+            }
+        }
+    }
 }
 
 struct SettingsInner {
     hwnd: HWND,
+    scale: f32,
+    layout: SettingsLayoutPx,
+    version_text: String,
     settings: Settings,
-    recording: Option<HotKeySlot>,
+    recording: Option<RecordingSlot>,
     suppress_next_syschar: bool,
-    btn_capture_hk: HWND,
-    btn_scroll_hk: HWND,
-    combo_done: HWND,
-    combo_format: HWND,
-    edit_save_dir: HWND,
-    combo_scroll: HWND,
-    lbl_scroll_hint: HWND,
-    chk_autostart: HWND,
-    font_regular: HFONT,
-    font_header: HFONT,
-    font_caption: HFONT,
-    bg_brush: HBRUSH,
+    hovered: Option<SettingsHitTarget>,
+    pressed: Option<SettingsHitTarget>,
+    tracking_mouse: bool,
+    cursor_arrow: HCURSOR,
+    cursor_hand: HCURSOR,
+    fonts: SettingsFonts,
+    pixmap: Pixmap,
+    surface: DibSurface,
+    dirty: bool,
     on_change: Box<dyn Fn(Settings)>,
     on_suspend_hotkeys: Box<dyn Fn(bool)>,
     on_close: Option<Box<dyn FnOnce()>>,
+}
+
+impl SettingsInner {
+    fn render_state(&self) -> SettingsRenderState {
+        let done_index = DoneAction::ALL
+            .iter()
+            .position(|a| *a == self.settings.after_capture)
+            .unwrap_or(0);
+        let format_index = ImageFormat::ALL
+            .iter()
+            .position(|f| *f == self.settings.image_format)
+            .unwrap_or(0);
+        let scroll_index = ScrollMode::ALL
+            .iter()
+            .position(|m| *m == self.settings.scroll_mode)
+            .unwrap_or(0);
+        SettingsRenderState {
+            done_index,
+            format_index,
+            scroll_index,
+            launch_at_login: self.settings.launch_at_login,
+            recording: self.recording,
+            hovered: self.hovered,
+            pressed: self.pressed,
+        }
+    }
+
+    fn redraw_surface(&mut self) {
+        let dc = self.surface.mem_dc();
+        let badge_text_w = measure_single_line_width(dc, self.fonts.badge, &self.version_text);
+        let badge_rect = self.layout.version_badge_rect(badge_text_w);
+        let state = self.render_state();
+
+        render_settings_chrome(&mut self.pixmap, &self.layout, &state, badge_rect);
+        self.surface.copy_from_pixmap(&self.pixmap);
+
+        let l = self.layout;
+        let pad_text_x = dip_to_px(10.0, self.scale, 8);
+
+        let text_primary = rgb_colorref(24, 28, 36);
+        let text_secondary = rgb_colorref(92, 101, 119);
+        let text_muted = rgb_colorref(115, 125, 143);
+        let text_accent = rgb_colorref(29, 78, 216);
+        let text_path = rgb_colorref(55, 65, 81);
+
+        // Header text & version pill
+        draw_text_rect(
+            dc,
+            self.fonts.title,
+            "MiniShot",
+            l.header_title,
+            text_primary,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        );
+        draw_text_rect(
+            dc,
+            self.fonts.caption,
+            "轻量截图与长截图工具",
+            l.header_subtitle,
+            text_muted,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        );
+        draw_text_rect(
+            dc,
+            self.fonts.badge,
+            &self.version_text,
+            badge_rect,
+            text_accent,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        );
+
+        // Section 1: 快捷键
+        draw_text_rect(
+            dc,
+            self.fonts.section,
+            "快捷键",
+            l.sec_hotkey_title,
+            text_secondary,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        );
+        draw_text_rect(
+            dc,
+            self.fonts.label,
+            "截图",
+            l.row_capture_label,
+            text_primary,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        );
+        let (cap_text, cap_color, cap_font) = if self.recording == Some(RecordingSlot::Capture) {
+            ("请按下快捷键…", text_accent, self.fonts.control_bold)
+        } else {
+            (
+                self.settings.capture_hotkey.display.as_str(),
+                text_primary,
+                self.fonts.control_bold,
+            )
+        };
+        draw_text_rect(
+            dc,
+            cap_font,
+            cap_text,
+            l.btn_capture_hk,
+            cap_color,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        );
+
+        draw_text_rect(
+            dc,
+            self.fonts.label,
+            "长截图",
+            l.row_scroll_label,
+            text_primary,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        );
+        let (scroll_text, scroll_color, scroll_font) =
+            if self.recording == Some(RecordingSlot::Scroll) {
+                ("请按下快捷键…", text_accent, self.fonts.control_bold)
+            } else {
+                (
+                    self.settings.scroll_hotkey.display.as_str(),
+                    text_primary,
+                    self.fonts.control_bold,
+                )
+            };
+        draw_text_rect(
+            dc,
+            scroll_font,
+            scroll_text,
+            l.btn_scroll_hk,
+            scroll_color,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        );
+
+        // Section 2: 输出
+        draw_text_rect(
+            dc,
+            self.fonts.section,
+            "输出",
+            l.sec_output_title,
+            text_secondary,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        );
+        draw_text_rect(
+            dc,
+            self.fonts.label,
+            "截图完成后",
+            l.row_done_label,
+            text_primary,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        );
+        for (i, action) in DoneAction::ALL.iter().enumerate() {
+            let active = i == state.done_index;
+            draw_text_rect(
+                dc,
+                if active {
+                    self.fonts.control_bold
+                } else {
+                    self.fonts.control
+                },
+                action.title(),
+                l.seg_done_items[i],
+                if active { text_primary } else { text_secondary },
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+        }
+
+        draw_text_rect(
+            dc,
+            self.fonts.label,
+            "图片格式",
+            l.row_format_label,
+            text_primary,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        );
+        for (i, fmt) in ImageFormat::ALL.iter().enumerate() {
+            let active = i == state.format_index;
+            draw_text_rect(
+                dc,
+                if active {
+                    self.fonts.control_bold
+                } else {
+                    self.fonts.control
+                },
+                fmt.title(),
+                l.seg_format_items[i],
+                if active { text_primary } else { text_secondary },
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+        }
+
+        draw_text_rect(
+            dc,
+            self.fonts.label,
+            "保存位置",
+            l.row_save_dir_label,
+            text_primary,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        );
+        let dir_text = self.settings.save_directory.to_string_lossy();
+        let dir_text_rect = RectI::new(
+            l.save_dir_box.x + pad_text_x,
+            l.save_dir_box.y,
+            (l.save_dir_box.width - pad_text_x * 2).max(16),
+            l.save_dir_box.height,
+        );
+        draw_text_rect(
+            dc,
+            self.fonts.control,
+            &dir_text,
+            dir_text_rect,
+            text_path,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_PATH_ELLIPSIS,
+        );
+        draw_text_rect(
+            dc,
+            self.fonts.control,
+            "选择…",
+            l.btn_browse,
+            text_primary,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        );
+
+        // Section 3: 长截图
+        draw_text_rect(
+            dc,
+            self.fonts.section,
+            "长截图",
+            l.sec_scroll_title,
+            text_secondary,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        );
+        draw_text_rect(
+            dc,
+            self.fonts.label,
+            "滚动方式",
+            l.row_scroll_mode_label,
+            text_primary,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        );
+        for (i, mode) in ScrollMode::ALL.iter().enumerate() {
+            let active = i == state.scroll_index;
+            draw_text_rect(
+                dc,
+                if active {
+                    self.fonts.control_bold
+                } else {
+                    self.fonts.control
+                },
+                mode.title(),
+                l.seg_scroll_items[i],
+                if active { text_primary } else { text_secondary },
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+        }
+        draw_text_rect(
+            dc,
+            self.fonts.caption,
+            scroll_mode_hint(self.settings.scroll_mode),
+            l.scroll_hint_rect,
+            text_muted,
+            DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX,
+        );
+
+        // Section 4: 通用与关于
+        draw_text_rect(
+            dc,
+            self.fonts.section,
+            "通用与关于",
+            l.sec_general_title,
+            text_secondary,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        );
+        draw_text_rect(
+            dc,
+            self.fonts.label,
+            "开机自动启动 MiniShot",
+            l.row_autostart_label,
+            text_primary,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        );
+        draw_text_rect(
+            dc,
+            self.fonts.label,
+            "当前版本",
+            l.row_version_label,
+            text_primary,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        );
+        draw_text_rect(
+            dc,
+            self.fonts.control,
+            &self.version_text,
+            l.row_version_value,
+            text_secondary,
+            DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        );
+
+        self.dirty = false;
+    }
+
+    fn mark_dirty(&mut self) -> HWND {
+        self.dirty = true;
+        self.hwnd
+    }
 }
 
 pub struct SettingsWindowHost {
@@ -109,6 +448,9 @@ impl SettingsWindowHost {
         let layout = compute_settings_layout(scale);
         let client_w = layout.client_w;
         let client_h = layout.client_h;
+
+        let pixmap = Pixmap::new(client_w as u32, client_h as u32)?;
+        let surface = DibSurface::new(client_w as u32, client_h as u32)?;
 
         let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
         let dpi = (scale * 96.0).round().max(96.0) as u32;
@@ -150,257 +492,44 @@ impl SettingsWindowHost {
             return None;
         }
 
-        let font_regular = create_segoe_font(13.0, scale, FW_NORMAL as i32);
-        let font_header = create_segoe_font(13.5, scale, FW_SEMIBOLD as i32);
-        let font_caption = create_segoe_font(11.5, scale, FW_NORMAL as i32);
-        let bg_brush = unsafe { CreateSolidBrush(rgb_colorref(246, 246, 248)) };
+        // Blend Windows 11 titlebar with our #F3F5F8 backdrop (harmless no-op on Windows 10).
+        let caption_color = rgb_colorref(243, 245, 248);
+        unsafe {
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_CAPTION_COLOR as u32,
+                &caption_color as *const u32 as *const _,
+                size_of::<u32>() as u32,
+            );
+        }
 
         let mut settings = current.clone();
         settings.launch_at_login = is_launch_at_login_enabled();
 
-        let pad_x = layout.pad_x;
-        let label_w = layout.label_w;
-        let ctrl_x = layout.ctrl_x;
-        let ctrl_w = layout.ctrl_w;
-        let label_y_off = layout.label_y_offset;
-        let row_h = layout.row_h;
-        let header_h = layout.header_h;
-
-        // Section 1: 快捷键
-        create_label(
-            hwnd,
-            "快捷键",
-            pad_x,
-            layout.y_sec_hotkey,
-            client_w - pad_x * 2,
-            header_h,
-            font_header,
-        );
-
-        create_label(
-            hwnd,
-            "截图：",
-            pad_x,
-            layout.y_capture_hk + label_y_off,
-            label_w,
-            row_h,
-            font_regular,
-        );
-        let btn_capture_hk = create_button(
-            hwnd,
-            &settings.capture_hotkey.display,
-            ctrl_x,
-            layout.y_capture_hk,
-            dip_to_px(170.0, scale, 140),
-            row_h,
-            ID_BTN_CAPTURE_HK,
-            BS_PUSHBUTTON as u32 | WS_TABSTOP,
-            font_regular,
-        );
-
-        create_label(
-            hwnd,
-            "长截图：",
-            pad_x,
-            layout.y_scroll_hk + label_y_off,
-            label_w,
-            row_h,
-            font_regular,
-        );
-        let btn_scroll_hk = create_button(
-            hwnd,
-            &settings.scroll_hotkey.display,
-            ctrl_x,
-            layout.y_scroll_hk,
-            dip_to_px(170.0, scale, 140),
-            row_h,
-            ID_BTN_SCROLL_HK,
-            BS_PUSHBUTTON as u32 | WS_TABSTOP,
-            font_regular,
-        );
-
-        // Section 2: 输出
-        create_label(
-            hwnd,
-            "输出",
-            pad_x,
-            layout.y_sec_output,
-            client_w - pad_x * 2,
-            header_h,
-            font_header,
-        );
-
-        create_label(
-            hwnd,
-            "截图完成后：",
-            pad_x,
-            layout.y_done + label_y_off,
-            label_w,
-            row_h,
-            font_regular,
-        );
-        let combo_done = create_combobox(
-            hwnd,
-            ctrl_x,
-            layout.y_done,
-            ctrl_w,
-            dip_to_px(160.0, scale, 120),
-            ID_COMBO_DONE,
-            font_regular,
-        );
-        for (i, action) in DoneAction::ALL.iter().enumerate() {
-            add_combo_item(combo_done, action.title());
-            if *action == settings.after_capture {
-                select_combo_item(combo_done, i);
-            }
-        }
-
-        create_label(
-            hwnd,
-            "图片格式：",
-            pad_x,
-            layout.y_format + label_y_off,
-            label_w,
-            row_h,
-            font_regular,
-        );
-        let combo_format = create_combobox(
-            hwnd,
-            ctrl_x,
-            layout.y_format,
-            dip_to_px(120.0, scale, 100),
-            dip_to_px(120.0, scale, 100),
-            ID_COMBO_FORMAT,
-            font_regular,
-        );
-        for (i, fmt) in ImageFormat::ALL.iter().enumerate() {
-            add_combo_item(combo_format, fmt.title());
-            if *fmt == settings.image_format {
-                select_combo_item(combo_format, i);
-            }
-        }
-
-        create_label(
-            hwnd,
-            "保存位置：",
-            pad_x,
-            layout.y_save_dir + label_y_off,
-            label_w,
-            row_h,
-            font_regular,
-        );
-        let browse_w = dip_to_px(76.0, scale, 64);
-        let edit_w = (ctrl_w - browse_w - dip_to_px(8.0, scale, 6)).max(80);
-        let edit_save_dir = create_readonly_edit(
-            hwnd,
-            &settings.save_directory.to_string_lossy(),
-            ctrl_x,
-            layout.y_save_dir,
-            edit_w,
-            row_h,
-            ID_EDIT_SAVE_DIR,
-            font_regular,
-        );
-        let _btn_browse = create_button(
-            hwnd,
-            "浏览…",
-            ctrl_x + edit_w + dip_to_px(8.0, scale, 6),
-            layout.y_save_dir,
-            browse_w,
-            row_h,
-            ID_BTN_BROWSE,
-            BS_PUSHBUTTON as u32 | WS_TABSTOP,
-            font_regular,
-        );
-
-        // Section 3: 长截图
-        create_label(
-            hwnd,
-            "长截图",
-            pad_x,
-            layout.y_sec_scroll,
-            client_w - pad_x * 2,
-            header_h,
-            font_header,
-        );
-
-        create_label(
-            hwnd,
-            "滚动方式：",
-            pad_x,
-            layout.y_scroll_mode + label_y_off,
-            label_w,
-            row_h,
-            font_regular,
-        );
-        let combo_scroll = create_combobox(
-            hwnd,
-            ctrl_x,
-            layout.y_scroll_mode,
-            dip_to_px(150.0, scale, 120),
-            dip_to_px(120.0, scale, 100),
-            ID_COMBO_SCROLL,
-            font_regular,
-        );
-        for (i, mode) in ScrollMode::ALL.iter().enumerate() {
-            add_combo_item(combo_scroll, mode.title());
-            if *mode == settings.scroll_mode {
-                select_combo_item(combo_scroll, i);
-            }
-        }
-
-        let lbl_scroll_hint = create_label(
-            hwnd,
-            scroll_mode_hint(settings.scroll_mode),
-            ctrl_x,
-            layout.y_scroll_hint,
-            ctrl_w,
-            layout.scroll_hint_h,
-            font_caption,
-        );
-
-        // Section 4: 通用
-        let chk_autostart = create_button(
-            hwnd,
-            "开机自动启动 MiniShot",
-            pad_x,
-            layout.y_autostart,
-            client_w - pad_x * 2,
-            row_h,
-            ID_CHK_AUTOSTART,
-            BS_AUTOCHECKBOX as u32 | WS_TABSTOP,
-            font_regular,
-        );
-        unsafe {
-            SendMessageW(
-                chk_autostart,
-                BM_SETCHECK,
-                if settings.launch_at_login {
-                    BST_CHECKED
-                } else {
-                    BST_UNCHECKED
-                },
-                0,
-            );
-        }
+        let (cursor_arrow, cursor_hand) = unsafe {
+            (
+                LoadCursorW(ptr::null_mut(), IDC_ARROW),
+                LoadCursorW(ptr::null_mut(), IDC_HAND),
+            )
+        };
 
         let inner = Rc::new(RefCell::new(SettingsInner {
             hwnd,
+            scale,
+            layout,
+            version_text: app_version_display(),
             settings,
             recording: None,
             suppress_next_syschar: false,
-            btn_capture_hk,
-            btn_scroll_hk,
-            combo_done,
-            combo_format,
-            edit_save_dir,
-            combo_scroll,
-            lbl_scroll_hint,
-            chk_autostart,
-            font_regular,
-            font_header,
-            font_caption,
-            bg_brush,
+            hovered: None,
+            pressed: None,
+            tracking_mouse: false,
+            cursor_arrow,
+            cursor_hand,
+            fonts: SettingsFonts::create(scale),
+            pixmap,
+            surface,
+            dirty: true,
             on_change,
             on_suspend_hotkeys,
             on_close: Some(on_close),
@@ -411,6 +540,7 @@ impl SettingsWindowHost {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, ctx_ptr as isize);
             ShowWindow(hwnd, SW_SHOW);
             SetForegroundWindow(hwnd);
+            InvalidateRect(hwnd, ptr::null(), 0);
         }
 
         Some(Self { hwnd, inner })
@@ -457,7 +587,7 @@ fn scroll_mode_hint(mode: ScrollMode) -> &'static str {
     }
 }
 
-fn pick_monitor_for_settings() -> (minishot_core::RectI, f32) {
+fn pick_monitor_for_settings() -> (RectI, f32) {
     if let Ok(monitors) = enumerate_monitors() {
         if !monitors.is_empty() {
             let cursor = cursor_position_px();
@@ -472,61 +602,52 @@ fn pick_monitor_for_settings() -> (minishot_core::RectI, f32) {
             return (chosen.work_area_px, s);
         }
     }
-    (minishot_core::RectI::new(0, 0, 1920, 1040), 1.0)
+    (RectI::new(0, 0, 1920, 1040), 1.0)
+}
+
+fn invalidate_hwnd(hwnd: HWND) {
+    if !hwnd.is_null() {
+        unsafe {
+            InvalidateRect(hwnd, ptr::null(), 0);
+        }
+    }
 }
 
 fn stop_recording(inner_rc: &Rc<RefCell<SettingsInner>>) {
-    let restore = {
+    let changed_hwnd = {
         let mut st = inner_rc.borrow_mut();
         st.suppress_next_syschar = false;
-        st.recording.take().map(|slot| match slot {
-            HotKeySlot::Capture => (
-                st.btn_capture_hk,
-                st.settings.capture_hotkey.display.clone(),
-            ),
-            HotKeySlot::Scroll => (st.btn_scroll_hk, st.settings.scroll_hotkey.display.clone()),
-        })
+        if st.recording.take().is_some() {
+            Some(st.mark_dirty())
+        } else {
+            None
+        }
     };
-    if let Some((btn_hwnd, display)) = restore {
-        set_window_text(btn_hwnd, &display);
+    if let Some(h) = changed_hwnd {
+        invalidate_hwnd(h);
         let st = inner_rc.borrow();
         (st.on_suspend_hotkeys)(false);
     }
 }
 
-fn start_recording(inner_rc: &Rc<RefCell<SettingsInner>>, slot: HotKeySlot) {
+fn start_recording(inner_rc: &Rc<RefCell<SettingsInner>>, slot: RecordingSlot) {
     let action = {
         let mut st = inner_rc.borrow_mut();
         if st.recording == Some(slot) {
             None
         } else {
-            let already_suspended = st.recording.is_some();
-            let prev_restore = st.recording.map(|prev| match prev {
-                HotKeySlot::Capture => (
-                    st.btn_capture_hk,
-                    st.settings.capture_hotkey.display.clone(),
-                ),
-                HotKeySlot::Scroll => (st.btn_scroll_hk, st.settings.scroll_hotkey.display.clone()),
-            });
+            let should_suspend = st.recording.is_none();
             st.recording = Some(slot);
-            let target_btn = match slot {
-                HotKeySlot::Capture => st.btn_capture_hk,
-                HotKeySlot::Scroll => st.btn_scroll_hk,
-            };
-            Some((!already_suspended, st.hwnd, prev_restore, target_btn))
+            Some((should_suspend, st.mark_dirty()))
         }
     };
 
-    let Some((should_suspend, hwnd, prev_restore, target_btn)) = action else {
+    let Some((should_suspend, hwnd)) = action else {
         stop_recording(inner_rc);
         return;
     };
 
-    if let Some((btn_hwnd, display)) = prev_restore {
-        set_window_text(btn_hwnd, &display);
-    }
-    set_window_text(target_btn, "请按下快捷键…");
-
+    invalidate_hwnd(hwnd);
     if should_suspend {
         let st = inner_rc.borrow();
         (st.on_suspend_hotkeys)(true);
@@ -559,34 +680,134 @@ fn handle_recorded_key(inner_rc: &Rc<RefCell<SettingsInner>>, vk: u32) -> bool {
         return true;
     };
 
-    let (btn_hwnd, display, updated) = {
+    let (hwnd, updated) = {
         let mut st = inner_rc.borrow_mut();
         st.recording = None;
-        // Suppress the trailing WM_SYSCHAR / WM_CHAR queued by TranslateMessage for Alt+<key>.
         st.suppress_next_syschar = true;
-        let display = combo.display.clone();
-        let btn_hwnd = match slot {
-            HotKeySlot::Capture => {
-                st.settings.capture_hotkey = combo;
-                st.btn_capture_hk
-            }
-            HotKeySlot::Scroll => {
-                st.settings.scroll_hotkey = combo;
-                st.btn_scroll_hk
-            }
-        };
-        (btn_hwnd, display, st.settings.clone())
+        match slot {
+            RecordingSlot::Capture => st.settings.capture_hotkey = combo,
+            RecordingSlot::Scroll => st.settings.scroll_hotkey = combo,
+        }
+        (st.mark_dirty(), st.settings.clone())
     };
 
-    set_window_text(btn_hwnd, &display);
-
-    // Emit updated settings first, then resume global hotkeys with the updated combination.
+    invalidate_hwnd(hwnd);
     {
         let st = inner_rc.borrow();
         (st.on_change)(updated);
         (st.on_suspend_hotkeys)(false);
     }
     true
+}
+
+fn handle_target_click(inner_rc: &Rc<RefCell<SettingsInner>>, target: SettingsHitTarget) {
+    match target {
+        SettingsHitTarget::CaptureHotkey => {
+            start_recording(inner_rc, RecordingSlot::Capture);
+        }
+        SettingsHitTarget::ScrollHotkey => {
+            start_recording(inner_rc, RecordingSlot::Scroll);
+        }
+        SettingsHitTarget::DoneAction(idx) => {
+            stop_recording(inner_rc);
+            if let Some(&action) = DoneAction::ALL.get(idx) {
+                let changed = {
+                    let mut st = inner_rc.borrow_mut();
+                    if st.settings.after_capture != action {
+                        st.settings.after_capture = action;
+                        Some(st.mark_dirty())
+                    } else {
+                        None
+                    }
+                };
+                if let Some(h) = changed {
+                    invalidate_hwnd(h);
+                    emit_settings_change(inner_rc);
+                }
+            }
+        }
+        SettingsHitTarget::ImageFormat(idx) => {
+            stop_recording(inner_rc);
+            if let Some(&fmt) = ImageFormat::ALL.get(idx) {
+                let changed = {
+                    let mut st = inner_rc.borrow_mut();
+                    if st.settings.image_format != fmt {
+                        st.settings.image_format = fmt;
+                        Some(st.mark_dirty())
+                    } else {
+                        None
+                    }
+                };
+                if let Some(h) = changed {
+                    invalidate_hwnd(h);
+                    emit_settings_change(inner_rc);
+                }
+            }
+        }
+        SettingsHitTarget::SaveDirBox | SettingsHitTarget::BrowseSaveDir => {
+            stop_recording(inner_rc);
+            let (hwnd, current_dir) = {
+                let st = inner_rc.borrow();
+                (st.hwnd, st.settings.save_directory.clone())
+            };
+            if let Some(chosen) = pick_folder(hwnd, "选择截图保存位置", Some(&current_dir))
+            {
+                let h = {
+                    let mut st = inner_rc.borrow_mut();
+                    st.settings.save_directory = chosen;
+                    st.mark_dirty()
+                };
+                invalidate_hwnd(h);
+                emit_settings_change(inner_rc);
+            }
+        }
+        SettingsHitTarget::ScrollMode(idx) => {
+            stop_recording(inner_rc);
+            if let Some(&mode) = ScrollMode::ALL.get(idx) {
+                let changed = {
+                    let mut st = inner_rc.borrow_mut();
+                    if st.settings.scroll_mode != mode {
+                        st.settings.scroll_mode = mode;
+                        Some(st.mark_dirty())
+                    } else {
+                        None
+                    }
+                };
+                if let Some(h) = changed {
+                    invalidate_hwnd(h);
+                    emit_settings_change(inner_rc);
+                }
+            }
+        }
+        SettingsHitTarget::AutostartToggle => {
+            stop_recording(inner_rc);
+            let (hwnd, next) = {
+                let st = inner_rc.borrow();
+                (st.hwnd, !st.settings.launch_at_login)
+            };
+            match set_launch_at_login(next) {
+                Ok(()) => {
+                    let h = {
+                        let mut st = inner_rc.borrow_mut();
+                        st.settings.launch_at_login = next;
+                        st.mark_dirty()
+                    };
+                    invalidate_hwnd(h);
+                    emit_settings_change(inner_rc);
+                }
+                Err(err) => {
+                    let actual = is_launch_at_login_enabled();
+                    let h = {
+                        let mut st = inner_rc.borrow_mut();
+                        st.settings.launch_at_login = actual;
+                        st.mark_dirty()
+                    };
+                    invalidate_hwnd(h);
+                    show_error(hwnd, "无法更新开机自启动", &err.to_string());
+                }
+            }
+        }
+    }
 }
 
 fn current_modifiers() -> Modifiers {
@@ -631,7 +852,7 @@ fn register_settings_class() -> bool {
             hInstance: hinstance,
             hIcon: icon,
             hCursor: LoadCursorW(ptr::null_mut(), IDC_ARROW),
-            hbrBackground: CreateSolidBrush(rgb_colorref(246, 246, 248)),
+            hbrBackground: ptr::null_mut(),
             lpszMenuName: ptr::null(),
             lpszClassName: cls.as_ptr(),
             hIconSm: icon,
@@ -643,9 +864,9 @@ fn register_settings_class() -> bool {
     ok
 }
 
-fn create_segoe_font(dip: f32, scale: f32, weight: i32) -> HFONT {
+fn create_ui_font(dip: f32, scale: f32, weight: i32) -> HFONT {
     let h = -dip_to_px(dip, scale, 11);
-    let face = to_wide_null("Segoe UI");
+    let face = to_wide_null("Microsoft YaHei UI");
     unsafe {
         CreateFontW(
             h,
@@ -666,152 +887,65 @@ fn create_segoe_font(dip: f32, scale: f32, weight: i32) -> HFONT {
     }
 }
 
-fn create_label(parent: HWND, text: &str, x: i32, y: i32, w: i32, h: i32, font: HFONT) -> HWND {
-    let cls = to_wide_null("STATIC");
-    let wide = to_wide_null(text);
+fn measure_single_line_width(hdc: HDC, font: HFONT, text: &str) -> i32 {
+    if text.is_empty() {
+        return 0;
+    }
+    let wide: Vec<u16> = text.encode_utf16().collect();
+    let Ok(len) = i32::try_from(wide.len()) else {
+        return 0;
+    };
+    let mut rc = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
     unsafe {
-        let hwnd = CreateWindowExW(
-            0,
-            cls.as_ptr(),
+        let old = SelectObject(hdc, font as HGDIOBJ);
+        DrawTextW(
+            hdc,
             wide.as_ptr(),
-            WS_CHILD | WS_VISIBLE | SS_LEFT_STYLE,
-            x,
-            y,
-            w,
-            h,
-            parent,
-            ptr::null_mut(),
-            GetModuleHandleW(ptr::null()),
-            ptr::null(),
+            len,
+            &mut rc,
+            DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX,
         );
-        if !hwnd.is_null() && !font.is_null() {
-            SendMessageW(hwnd, WM_SETFONT, font as WPARAM, 1);
+        if !old.is_null() {
+            SelectObject(hdc, old);
         }
-        hwnd
     }
+    (rc.right - rc.left).max(0)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn create_button(
-    parent: HWND,
-    text: &str,
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
-    id: usize,
-    extra_style: u32,
-    font: HFONT,
-) -> HWND {
-    let cls = to_wide_null("BUTTON");
-    let wide = to_wide_null(text);
+fn draw_text_rect(hdc: HDC, font: HFONT, text: &str, rect: RectI, color: u32, flags: u32) {
+    if text.is_empty() || rect.is_empty() {
+        return;
+    }
+    let wide: Vec<u16> = text.encode_utf16().collect();
+    let Ok(len) = i32::try_from(wide.len()) else {
+        return;
+    };
+    let mut rc = RECT {
+        left: rect.x,
+        top: rect.y,
+        right: rect.right(),
+        bottom: rect.bottom(),
+    };
     unsafe {
-        let hwnd = CreateWindowExW(
-            0,
-            cls.as_ptr(),
-            wide.as_ptr(),
-            WS_CHILD | WS_VISIBLE | extra_style,
-            x,
-            y,
-            w,
-            h,
-            parent,
-            id as HMENU,
-            GetModuleHandleW(ptr::null()),
-            ptr::null(),
-        );
-        if !hwnd.is_null() && !font.is_null() {
-            SendMessageW(hwnd, WM_SETFONT, font as WPARAM, 1);
+        let old = SelectObject(hdc, font as HGDIOBJ);
+        SetBkMode(hdc, TRANSPARENT as i32);
+        SetTextColor(hdc, color);
+        DrawTextW(hdc, wide.as_ptr(), len, &mut rc, flags);
+        if !old.is_null() {
+            SelectObject(hdc, old);
         }
-        hwnd
     }
 }
 
-fn create_combobox(
-    parent: HWND,
-    x: i32,
-    y: i32,
-    w: i32,
-    drop_h: i32,
-    id: usize,
-    font: HFONT,
-) -> HWND {
-    let cls = to_wide_null("COMBOBOX");
-    unsafe {
-        let hwnd = CreateWindowExW(
-            0,
-            cls.as_ptr(),
-            ptr::null(),
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST as u32,
-            x,
-            y,
-            w,
-            drop_h,
-            parent,
-            id as HMENU,
-            GetModuleHandleW(ptr::null()),
-            ptr::null(),
-        );
-        if !hwnd.is_null() && !font.is_null() {
-            SendMessageW(hwnd, WM_SETFONT, font as WPARAM, 1);
-        }
-        hwnd
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn create_readonly_edit(
-    parent: HWND,
-    text: &str,
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
-    id: usize,
-    font: HFONT,
-) -> HWND {
-    let cls = to_wide_null("EDIT");
-    let wide = to_wide_null(text);
-    unsafe {
-        let hwnd = CreateWindowExW(
-            0,
-            cls.as_ptr(),
-            wide.as_ptr(),
-            WS_CHILD | WS_VISIBLE | WS_BORDER | ES_READONLY as u32 | ES_AUTOHSCROLL as u32,
-            x,
-            y,
-            w,
-            h,
-            parent,
-            id as HMENU,
-            GetModuleHandleW(ptr::null()),
-            ptr::null(),
-        );
-        if !hwnd.is_null() && !font.is_null() {
-            SendMessageW(hwnd, WM_SETFONT, font as WPARAM, 1);
-        }
-        hwnd
-    }
-}
-
-fn add_combo_item(combo: HWND, label: &str) {
-    let wide = to_wide_null(label);
-    unsafe {
-        SendMessageW(combo, CB_ADDSTRING, 0, wide.as_ptr() as LPARAM);
-    }
-}
-
-fn select_combo_item(combo: HWND, index: usize) {
-    unsafe {
-        SendMessageW(combo, CB_SETCURSEL, index, 0);
-    }
-}
-
-fn set_window_text(hwnd: HWND, text: &str) {
-    let wide = to_wide_null(text);
-    unsafe {
-        SetWindowTextW(hwnd, wide.as_ptr());
-    }
+fn decode_lparam_point(lparam: LPARAM) -> PointI {
+    let x = ((lparam & 0xFFFF) as u16 as i16) as i32;
+    let y = (((lparam >> 16) & 0xFFFF) as u16 as i16) as i32;
+    PointI::new(x, y)
 }
 
 const fn rgb_colorref(r: u8, g: u8, b: u8) -> u32 {
@@ -833,18 +967,7 @@ unsafe extern "system" fn settings_wnd_proc(
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
         let inner = Box::from_raw(ctx_ptr);
         let on_close = if let Ok(mut st) = inner.try_borrow_mut() {
-            for f in [st.font_regular, st.font_header, st.font_caption] {
-                if !f.is_null() {
-                    DeleteObject(f as HGDIOBJ);
-                }
-            }
-            if !st.bg_brush.is_null() {
-                DeleteObject(st.bg_brush as HGDIOBJ);
-            }
-            st.font_regular = ptr::null_mut();
-            st.font_header = ptr::null_mut();
-            st.font_caption = ptr::null_mut();
-            st.bg_brush = ptr::null_mut();
+            st.fonts.destroy();
             st.on_close.take()
         } else {
             None
@@ -858,20 +981,132 @@ unsafe extern "system" fn settings_wnd_proc(
     let inner_rc = Rc::clone(&*ctx_ptr);
 
     match msg {
-        WM_CTLCOLORSTATIC => {
-            if let Ok(st) = inner_rc.try_borrow() {
-                let hdc = wparam as HDC;
-                let ctrl = lparam as HWND;
-                SetBkMode(hdc, TRANSPARENT as i32);
-                SetBkColor(hdc, rgb_colorref(246, 246, 248));
-                if ctrl == st.lbl_scroll_hint {
-                    SetTextColor(hdc, rgb_colorref(102, 102, 110));
-                } else {
-                    SetTextColor(hdc, rgb_colorref(28, 28, 32));
+        WM_ERASEBKGND => 1,
+        WM_PAINT => {
+            let mut ps: PAINTSTRUCT = std::mem::zeroed();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            if !hdc.is_null() {
+                if let Ok(mut st) = inner_rc.try_borrow_mut() {
+                    if st.dirty {
+                        st.redraw_surface();
+                    }
+                    st.surface.blit_to(hdc, 0, 0);
                 }
-                return st.bg_brush as LRESULT;
+            }
+            EndPaint(hwnd, &ps);
+            0
+        }
+        WM_SETCURSOR => {
+            if (lparam & 0xFFFF) as u32 == HTCLIENT {
+                if let Ok(st) = inner_rc.try_borrow() {
+                    let cur = if st.hovered.is_some() {
+                        st.cursor_hand
+                    } else {
+                        st.cursor_arrow
+                    };
+                    if !cur.is_null() {
+                        SetCursor(cur);
+                        return 1;
+                    }
+                }
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_MOUSEMOVE => {
+            let pt = decode_lparam_point(lparam);
+            let (needs_track, dirty_hwnd, cur) = {
+                let mut st = inner_rc.borrow_mut();
+                let needs_track = !st.tracking_mouse;
+                if needs_track {
+                    st.tracking_mouse = true;
+                }
+                let next_hover = st.layout.hit_test(pt);
+                let dirty_hwnd = if next_hover != st.hovered {
+                    st.hovered = next_hover;
+                    Some(st.mark_dirty())
+                } else {
+                    None
+                };
+                let cur = if st.hovered.is_some() {
+                    st.cursor_hand
+                } else {
+                    st.cursor_arrow
+                };
+                (needs_track, dirty_hwnd, cur)
+            };
+            if needs_track {
+                let mut tme = TRACKMOUSEEVENT {
+                    cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                TrackMouseEvent(&mut tme);
+            }
+            if !cur.is_null() {
+                SetCursor(cur);
+            }
+            if let Some(h) = dirty_hwnd {
+                invalidate_hwnd(h);
+            }
+            0
+        }
+        WM_MOUSELEAVE => {
+            let dirty_hwnd = {
+                let mut st = inner_rc.borrow_mut();
+                st.tracking_mouse = false;
+                if st.hovered.take().is_some() || st.pressed.take().is_some() {
+                    Some(st.mark_dirty())
+                } else {
+                    None
+                }
+            };
+            if let Some(h) = dirty_hwnd {
+                invalidate_hwnd(h);
+            }
+            0
+        }
+        WM_LBUTTONDOWN => {
+            SetFocus(hwnd);
+            let pt = decode_lparam_point(lparam);
+            let (hit, dirty_hwnd, cancel_rec) = {
+                let mut st = inner_rc.borrow_mut();
+                let hit = st.layout.hit_test(pt);
+                let cancel_rec = st.recording.is_some()
+                    && !matches!(
+                        hit,
+                        Some(SettingsHitTarget::CaptureHotkey | SettingsHitTarget::ScrollHotkey)
+                    );
+                st.hovered = hit;
+                st.pressed = hit;
+                (hit, st.mark_dirty(), cancel_rec)
+            };
+            if cancel_rec {
+                stop_recording(&inner_rc);
+            }
+            if hit.is_some() {
+                invalidate_hwnd(dirty_hwnd);
+            }
+            0
+        }
+        WM_LBUTTONUP => {
+            let pt = decode_lparam_point(lparam);
+            let (activated, dirty_hwnd) = {
+                let mut st = inner_rc.borrow_mut();
+                let released_on = st.layout.hit_test(pt);
+                let prev_pressed = st.pressed.take();
+                st.hovered = released_on;
+                let activated = match (prev_pressed, released_on) {
+                    (Some(a), Some(b)) if a == b => Some(a),
+                    _ => None,
+                };
+                (activated, st.mark_dirty())
+            };
+            invalidate_hwnd(dirty_hwnd);
+            if let Some(target) = activated {
+                handle_target_click(&inner_rc, target);
+            }
+            0
         }
         WM_KEYDOWN | WM_SYSKEYDOWN => {
             if handle_recorded_key(&inner_rc, wparam as u32) {
@@ -894,91 +1129,6 @@ unsafe extern "system" fn settings_wnd_proc(
                 stop_recording(&inner_rc);
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
-        }
-        WM_COMMAND => {
-            let id = wparam & 0xFFFF;
-            let code = ((wparam >> 16) & 0xFFFF) as u32;
-            match (id, code) {
-                (ID_BTN_CAPTURE_HK, BN_CLICKED) => {
-                    start_recording(&inner_rc, HotKeySlot::Capture);
-                }
-                (ID_BTN_SCROLL_HK, BN_CLICKED) => {
-                    start_recording(&inner_rc, HotKeySlot::Scroll);
-                }
-                (ID_COMBO_DONE, CBN_SELCHANGE) => {
-                    stop_recording(&inner_rc);
-                    let combo = inner_rc.borrow().combo_done;
-                    let idx = SendMessageW(combo, CB_GETCURSEL, 0, 0);
-                    if idx >= 0 && (idx as usize) < DoneAction::ALL.len() {
-                        inner_rc.borrow_mut().settings.after_capture =
-                            DoneAction::ALL[idx as usize];
-                        emit_settings_change(&inner_rc);
-                    }
-                }
-                (ID_COMBO_FORMAT, CBN_SELCHANGE) => {
-                    stop_recording(&inner_rc);
-                    let combo = inner_rc.borrow().combo_format;
-                    let idx = SendMessageW(combo, CB_GETCURSEL, 0, 0);
-                    if idx >= 0 && (idx as usize) < ImageFormat::ALL.len() {
-                        inner_rc.borrow_mut().settings.image_format =
-                            ImageFormat::ALL[idx as usize];
-                        emit_settings_change(&inner_rc);
-                    }
-                }
-                (ID_BTN_BROWSE, BN_CLICKED) => {
-                    stop_recording(&inner_rc);
-                    // Drop RefCell borrow before running modal folder picker.
-                    let (current_dir, edit_hwnd) = {
-                        let st = inner_rc.borrow();
-                        (st.settings.save_directory.clone(), st.edit_save_dir)
-                    };
-                    if let Some(chosen) = pick_folder(hwnd, "选择截图保存位置", Some(&current_dir))
-                    {
-                        let text = chosen.to_string_lossy().into_owned();
-                        inner_rc.borrow_mut().settings.save_directory = chosen;
-                        set_window_text(edit_hwnd, &text);
-                        emit_settings_change(&inner_rc);
-                    }
-                }
-                (ID_COMBO_SCROLL, CBN_SELCHANGE) => {
-                    stop_recording(&inner_rc);
-                    let combo = inner_rc.borrow().combo_scroll;
-                    let idx = SendMessageW(combo, CB_GETCURSEL, 0, 0);
-                    if idx >= 0 && (idx as usize) < ScrollMode::ALL.len() {
-                        let mode = ScrollMode::ALL[idx as usize];
-                        let hint_hwnd = {
-                            let mut st = inner_rc.borrow_mut();
-                            st.settings.scroll_mode = mode;
-                            st.lbl_scroll_hint
-                        };
-                        set_window_text(hint_hwnd, scroll_mode_hint(mode));
-                        emit_settings_change(&inner_rc);
-                    }
-                }
-                (ID_CHK_AUTOSTART, BN_CLICKED) => {
-                    stop_recording(&inner_rc);
-                    let chk_hwnd = inner_rc.borrow().chk_autostart;
-                    let checked = SendMessageW(chk_hwnd, BM_GETCHECK, 0, 0) as usize == BST_CHECKED;
-                    match set_launch_at_login(checked) {
-                        Ok(()) => {
-                            inner_rc.borrow_mut().settings.launch_at_login = checked;
-                            emit_settings_change(&inner_rc);
-                        }
-                        Err(err) => {
-                            let actual = is_launch_at_login_enabled();
-                            SendMessageW(
-                                chk_hwnd,
-                                BM_SETCHECK,
-                                if actual { BST_CHECKED } else { BST_UNCHECKED },
-                                0,
-                            );
-                            show_error(hwnd, "无法更新开机自启动", &err.to_string());
-                        }
-                    }
-                }
-                _ => {}
-            }
-            0
         }
         WM_CLOSE => {
             stop_recording(&inner_rc);

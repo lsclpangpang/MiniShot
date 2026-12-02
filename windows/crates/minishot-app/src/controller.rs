@@ -15,7 +15,7 @@ use minishot_win_platform::dialog::show_error;
 use minishot_win_platform::dpi::{enable_per_monitor_dpi_awareness, enumerate_monitors};
 use minishot_win_platform::focus::{restore_foreground, save_foreground, SavedFocus};
 use minishot_win_platform::hotkeys::{
-    register_hotkey, unregister_hotkey, HOTKEY_ID_CAPTURE, HOTKEY_ID_SCROLL, HOTKEY_ID_SCROLL_ESC,
+    register_hotkey, unregister_hotkey, HOTKEY_ID_CAPTURE, HOTKEY_ID_SCROLL, HOTKEY_ID_SCROLL_DONE,
 };
 use minishot_win_platform::single_instance::{SingleInstanceGuard, DEFAULT_MUTEX_NAME};
 use minishot_win_platform::to_wide_null;
@@ -448,7 +448,7 @@ fn shutdown_controller(ctrl_rc: &Rc<RefCell<AppController>>) {
     let (overlay, scroll, editors, settings_win, tray, single_instance, msg_hwnd) = {
         let mut ctrl = ctrl_rc.borrow_mut();
         ctrl.suspend_hotkeys();
-        unregister_hotkey(ctrl.message_hwnd, HOTKEY_ID_SCROLL_ESC);
+        unregister_hotkey(ctrl.message_hwnd, HOTKEY_ID_SCROLL_DONE);
         let overlay = ctrl.overlay.take();
         let scroll = ctrl.scroll_session.take();
         let editors = std::mem::take(&mut ctrl.editors);
@@ -658,7 +658,7 @@ unsafe extern "system" fn message_wnd_proc(
                     let errors = ctrl_rc.borrow_mut().start_capture(true, 0);
                     show_deferred_errors(errors);
                 }
-                HOTKEY_ID_SCROLL_ESC => {
+                HOTKEY_ID_SCROLL_DONE => {
                     // Stop scrolling and open the editor with stitched content (matching macOS
                     // ScrollSession.swift; returns None if no frame has been stitched yet).
                     let mut session = ctrl_rc.borrow_mut().scroll_session.take();

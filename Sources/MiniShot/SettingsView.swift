@@ -72,6 +72,15 @@ struct SettingsView: View {
                     Permissions.openAccessibilitySettings()
                 }
             }
+
+            Section("关于") {
+                LabeledContent("当前版本") {
+                    Text(Self.appVersionDisplay)
+                        .font(.body.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                }
+            }
         }
         .formStyle(.grouped)
         .frame(width: 480)
@@ -95,6 +104,16 @@ struct SettingsView: View {
                 Button("去授权", action: action)
             }
         }
+    }
+
+    private static var appVersionDisplay: String {
+        let info = Bundle.main.infoDictionary
+        let short = (info?["CFBundleShortVersionString"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let version = (short?.isEmpty == false) ? short! : "0.2.0"
+        let commit = (info?["MiniShotBuildCommit"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return commit.isEmpty ? "v\(version)" : "v\(version) (\(commit))"
     }
 
     private func chooseDirectory() {

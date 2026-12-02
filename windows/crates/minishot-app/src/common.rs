@@ -194,6 +194,22 @@ pub fn format_tray_scroll_label(hotkey_display: &str) -> String {
     format!("长截图（{hotkey_display}）")
 }
 
+/// Formats an application version and optional short commit SHA for UI display.
+pub fn format_app_version(version: &str, commit: &str) -> String {
+    let v = version.trim().trim_start_matches('v');
+    let c = commit.trim();
+    if c.is_empty() {
+        format!("v{v}")
+    } else {
+        format!("v{v} ({c})")
+    }
+}
+
+/// Returns the compile-time MiniShot version display string (e.g. `v0.2.0` or `v0.2.0 (94e5c4c)`).
+pub fn app_version_display() -> String {
+    format_app_version(env!("MINISHOT_APP_VERSION"), env!("MINISHOT_APP_COMMIT"))
+}
+
 /// Scales logical DIPs to physical pixels, clamping to at least `min_px`.
 pub fn dip_to_px(dip: f32, scale: f32, min_px: i32) -> i32 {
     let s = if scale > 0.0 { scale } else { 1.0 };
@@ -368,103 +384,6 @@ pub fn compute_editor_viewport_and_scroll(
     (viewport_h, clamped_y)
 }
 
-/// DPI-scaled pixel layout for `SettingsWindow`, deriving `client_h` directly from the bottom-most
-/// control so no control is ever clipped at 100%, 125%, 150%, or 200% Windows display scaling.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SettingsLayoutPx {
-    pub client_w: i32,
-    pub client_h: i32,
-    pub pad_x: i32,
-    pub label_w: i32,
-    pub ctrl_x: i32,
-    pub ctrl_w: i32,
-    pub label_y_offset: i32,
-    pub row_h: i32,
-    pub header_h: i32,
-    pub y_sec_hotkey: i32,
-    pub y_capture_hk: i32,
-    pub y_scroll_hk: i32,
-    pub y_sec_output: i32,
-    pub y_done: i32,
-    pub y_format: i32,
-    pub y_save_dir: i32,
-    pub y_sec_scroll: i32,
-    pub y_scroll_mode: i32,
-    pub y_scroll_hint: i32,
-    pub scroll_hint_h: i32,
-    pub y_autostart: i32,
-    pub bottom_margin: i32,
-}
-
-pub fn compute_settings_layout(scale: f32) -> SettingsLayoutPx {
-    let client_w = dip_to_px(460.0, scale, 420);
-    let pad_x = dip_to_px(20.0, scale, 16);
-    let label_w = dip_to_px(110.0, scale, 96);
-    let ctrl_x = pad_x + label_w + dip_to_px(8.0, scale, 6);
-    let ctrl_w = client_w - ctrl_x - pad_x;
-    let label_y_offset = dip_to_px(3.0, scale, 2);
-    let row_h = dip_to_px(26.0, scale, 22);
-    let row_step = dip_to_px(34.0, scale, 28);
-    let header_h = dip_to_px(20.0, scale, 18);
-    let header_gap = dip_to_px(6.0, scale, 4);
-    let section_gap = dip_to_px(14.0, scale, 10);
-    let scroll_hint_h = dip_to_px(38.0, scale, 34);
-    let hint_gap = dip_to_px(10.0, scale, 8);
-    let bottom_margin = dip_to_px(18.0, scale, 16);
-
-    let mut y = dip_to_px(16.0, scale, 12);
-    let y_sec_hotkey = y;
-    y += header_h + header_gap;
-    let y_capture_hk = y;
-    y += row_step;
-    let y_scroll_hk = y;
-    y += row_step + section_gap;
-
-    let y_sec_output = y;
-    y += header_h + header_gap;
-    let y_done = y;
-    y += row_step;
-    let y_format = y;
-    y += row_step;
-    let y_save_dir = y;
-    y += row_step + section_gap;
-
-    let y_sec_scroll = y;
-    y += header_h + header_gap;
-    let y_scroll_mode = y;
-    y += row_step;
-    let y_scroll_hint = y;
-    y += scroll_hint_h + hint_gap;
-
-    let y_autostart = y;
-    let client_h = (y_autostart + row_h + bottom_margin).max(dip_to_px(420.0, scale, 390));
-
-    SettingsLayoutPx {
-        client_w,
-        client_h,
-        pad_x,
-        label_w,
-        ctrl_x,
-        ctrl_w,
-        label_y_offset,
-        row_h,
-        header_h,
-        y_sec_hotkey,
-        y_capture_hk,
-        y_scroll_hk,
-        y_sec_output,
-        y_done,
-        y_format,
-        y_save_dir,
-        y_sec_scroll,
-        y_scroll_mode,
-        y_scroll_hint,
-        scroll_hint_h,
-        y_autostart,
-        bottom_margin,
-    }
-}
-
 /// Reliable DIP-scaled double-click detector complementing Win32 `WM_LBUTTONDBLCLK`.
 ///
 /// On HiDPI Windows laptops/touchpads (150%–200% scaling), Win32's default `SM_CXDOUBLECLK`
@@ -625,22 +544,10 @@ mod tests {
     }
 
     #[test]
-    fn settings_layout_fits_autostart_with_margin_across_dpi_scales() {
-        for scale in [1.0_f32, 1.25, 1.5, 1.75, 2.0] {
-            let l = compute_settings_layout(scale);
-            let min_margin = dip_to_px(16.0, scale, 16);
-            assert!(
-                l.y_autostart + l.row_h + min_margin <= l.client_h,
-                "autostart checkbox clipped at scale={scale}: bottom={} margin={min_margin} client_h={}",
-                l.y_autostart + l.row_h,
-                l.client_h
-            );
-            assert!(
-                l.y_scroll_hint + l.scroll_hint_h < l.y_autostart,
-                "scroll hint overlaps autostart at scale={scale}"
-            );
-            assert!(l.ctrl_w > dip_to_px(200.0, scale, 180));
-        }
+    fn app_version_formats_with_and_without_commit() {
+        assert_eq!(format_app_version("0.2.0", ""), "v0.2.0");
+        assert_eq!(format_app_version("v0.2.0", "94e5c4c"), "v0.2.0 (94e5c4c)");
+        assert!(app_version_display().starts_with('v'));
     }
 
     #[test]

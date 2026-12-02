@@ -9,7 +9,8 @@ final class ScrollSession {
     private enum Step { case unchanged, appended, failed, backward, limitReached }
 
     private static let maxHeight = 30_000
-    private static let escHotKeyID: UInt32 = 90
+    private static let returnHotKeyID: UInt32 = 90
+    private static let keypadEnterHotKeyID: UInt32 = 91
 
     private let screen: NSScreen
     /// 屏幕内的点坐标（左下角原点）
@@ -48,7 +49,10 @@ final class ScrollSession {
         panel.onDone = { [weak self] in self?.finish(cancelled: false) }
         panel.onCancel = { [weak self] in self?.finish(cancelled: true) }
         panel.show()
-        HotKeyCenter.shared.set(id: Self.escHotKeyID, combo: KeyCombo(keyCode: 53, modifiers: 0, display: "⎋")) { [weak self] in
+        HotKeyCenter.shared.set(id: Self.returnHotKeyID, combo: KeyCombo(keyCode: 36, modifiers: 0, display: "↩")) { [weak self] in
+            self?.finish(cancelled: false)
+        }
+        HotKeyCenter.shared.set(id: Self.keypadEnterHotKeyID, combo: KeyCombo(keyCode: 76, modifiers: 0, display: "⌤")) { [weak self] in
             self?.finish(cancelled: false)
         }
         if auto && !Permissions.accessibility {
@@ -88,7 +92,7 @@ final class ScrollSession {
     // MARK: - 手动滚动
 
     private func manualLoop() async throws {
-        panel.setHint("请向下滚动页面\n完成后按 Esc 或点「完成」")
+        panel.setHint("请向下滚动页面\n完成后按回车或点「完成」")
         while !finished {
             try await Task.sleep(nanoseconds: 80_000_000)
             guard let image = try? await grabber?.capture(), !finished else { continue }
@@ -99,7 +103,7 @@ final class ScrollSession {
     // MARK: - 自动滚动
 
     private func autoLoop() async throws {
-        panel.setHint("正在自动滚动，请不要移动鼠标\n按 Esc 或点「完成」停止")
+        panel.setHint("正在自动滚动，请不要移动鼠标\n按回车或点「完成」停止")
         let center = CGPoint(x: globalRect.midX, y: (NSScreen.screens.first?.frame.height ?? 0) - globalRect.midY)
         CGWarpMouseCursorPosition(center)
         let stepPoints = rect.height * 0.6
@@ -250,7 +254,8 @@ final class ScrollSession {
         guard !finished else { return }
         finished = true
         task?.cancel()
-        HotKeyCenter.shared.remove(id: Self.escHotKeyID)
+        HotKeyCenter.shared.remove(id: Self.returnHotKeyID)
+        HotKeyCenter.shared.remove(id: Self.keypadEnterHotKeyID)
         border.orderOut(nil)
         panel.close()
         let image = cancelled ? nil : stitcher?.makeImage()

@@ -2,6 +2,8 @@
 
 #[cfg_attr(not(windows), allow(dead_code))]
 mod common;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod settings_ui;
 
 #[cfg(windows)]
 mod controller;

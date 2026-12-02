@@ -1,7 +1,7 @@
 //! Scrolling capture session UI & background capture loop:
 //! click-through red dashed `BorderWindow` (`WDA_EXCLUDEFROMCAPTURE`), draggable floating
 //! `ScrollPanel` (live bottom-aligned 300ms-throttled stitched preview, pixel height badge,
-//! warning banner, mode hint, Cancel/Done buttons), global `Esc` hotkey, and manual/auto scroll
+//! warning banner, mode hint, Cancel/Done buttons), global `Enter` hotkey, and manual/auto scroll
 //! capture execution.
 
 use std::cell::RefCell;
@@ -24,7 +24,7 @@ use minishot_core::stitch::{
 use minishot_core::{KeyCombo, Modifiers, PointI, RectI, RgbaImage, ScrollMode};
 use minishot_win_platform::capture::{exclude_window_from_capture, RegionGrabber};
 use minishot_win_platform::dialog::show_error;
-use minishot_win_platform::hotkeys::{register_hotkey, unregister_hotkey, HOTKEY_ID_SCROLL_ESC};
+use minishot_win_platform::hotkeys::{register_hotkey, unregister_hotkey, HOTKEY_ID_SCROLL_DONE};
 use minishot_win_platform::scroll_input::{move_cursor_px, send_chunked_scroll};
 use minishot_win_platform::{to_wide_null, PlatformError};
 use tiny_skia::{Color, Paint, PathBuilder, Pixmap, Rect, Stroke, StrokeDash, Transform};
@@ -37,7 +37,7 @@ use windows_sys::Win32::Graphics::Gdi::{
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::HiDpi::AdjustWindowRectExForDpi;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_RETURN;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW, KillTimer, LoadCursorW,
     PostMessageW, RegisterClassExW, SendMessageW, SetTimer, SetWindowLongPtrW, SetWindowTextW,
@@ -110,7 +110,7 @@ struct ScrollSessionInner {
     last_preview: Instant,
     on_finish: Option<Box<dyn FnOnce(Option<ScrollResult>)>>,
     finished: bool,
-    esc_registered: bool,
+    done_hotkey_registered: bool,
 }
 
 pub struct ScrollSessionHost {
@@ -233,8 +233,8 @@ impl ScrollSessionHost {
             font_small,
         );
         let initial_hint = match mode {
-            ScrollMode::Manual => "请向下滚动页面\n完成后按 Esc 或点「完成」",
-            ScrollMode::Auto => "正在自动滚动，请不要移动鼠标\n按 Esc 或点「完成」停止",
+            ScrollMode::Manual => "请向下滚动页面\n完成后按回车或点「完成」",
+            ScrollMode::Auto => "正在自动滚动，请不要移动鼠标\n按回车或点「完成」停止",
         };
         let hint_hwnd = create_static_label(
             panel_hwnd,
@@ -271,12 +271,13 @@ impl ScrollSessionHost {
             font_regular,
         );
 
-        let esc_combo = KeyCombo {
-            vk: VK_ESCAPE as u32,
+        let enter_combo = KeyCombo {
+            vk: VK_RETURN as u32,
             modifiers: Modifiers::NONE,
-            display: "Esc".to_string(),
+            display: "Enter".to_string(),
         };
-        let esc_registered = register_hotkey(owner_hwnd, HOTKEY_ID_SCROLL_ESC, &esc_combo).is_ok();
+        let done_hotkey_registered =
+            register_hotkey(owner_hwnd, HOTKEY_ID_SCROLL_DONE, &enter_combo).is_ok();
 
         let inner = Rc::new(RefCell::new(ScrollSessionInner {
             owner_hwnd,
@@ -311,7 +312,7 @@ impl ScrollSessionHost {
             last_preview: Instant::now() - Duration::from_secs(10),
             on_finish: Some(on_finish),
             finished: false,
-            esc_registered,
+            done_hotkey_registered,
         }));
 
         let panel_ctx = Box::new(Rc::clone(&inner));
@@ -351,8 +352,8 @@ fn finish_session(session: &Rc<RefCell<ScrollSessionInner>>, cancelled: bool) {
         let panel_hwnd = inner.panel_hwnd;
         let border_hwnd = inner.border_hwnd;
         let owner_hwnd = inner.owner_hwnd;
-        let esc_registered = inner.esc_registered;
-        inner.esc_registered = false;
+        let done_hotkey_registered = inner.done_hotkey_registered;
+        inner.done_hotkey_registered = false;
         inner.panel_hwnd = ptr::null_mut();
         inner.border_hwnd = ptr::null_mut();
 
@@ -361,8 +362,8 @@ fn finish_session(session: &Rc<RefCell<ScrollSessionInner>>, cancelled: bool) {
                 KillTimer(panel_hwnd, TIMER_SETTLE);
                 KillTimer(panel_hwnd, TIMER_MANUAL_POLL);
             }
-            if esc_registered {
-                unregister_hotkey(owner_hwnd, HOTKEY_ID_SCROLL_ESC);
+            if done_hotkey_registered {
+                unregister_hotkey(owner_hwnd, HOTKEY_ID_SCROLL_DONE);
             }
         }
 
