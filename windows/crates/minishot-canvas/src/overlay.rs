@@ -772,6 +772,14 @@ impl OverlayState {
                 }
                 OverlayCommand::None
             }
+            OverlayKey::Char('s' | 'S') if !ctrl && !shift => {
+                if !self.is_editing_text()
+                    && matches!(self.phase, OverlayPhase::Selected | OverlayPhase::Locked)
+                {
+                    return self.start_scroll();
+                }
+                OverlayCommand::None
+            }
             OverlayKey::Char(_) => OverlayCommand::None,
         }
     }

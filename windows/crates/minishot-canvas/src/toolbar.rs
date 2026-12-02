@@ -153,7 +153,7 @@ impl ToolbarLayout {
                     108.0,
                     btn,
                     "开始长截图",
-                    "开始长截图",
+                    "开始长截图 (Enter 或 S)",
                     true,
                 );
                 push_row1(
@@ -210,7 +210,7 @@ impl ToolbarLayout {
                         btn,
                         btn,
                         "长截图",
-                        "长截图",
+                        "长截图 (S)",
                         false,
                     );
                     push_row1(ToolbarItemKind::Separator, sep_w, 18.0, "", "", false);

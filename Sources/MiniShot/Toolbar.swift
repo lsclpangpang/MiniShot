@@ -77,8 +77,10 @@ final class Toolbar: NSView {
     private func build() {
         switch kind {
         case .scrollStart:
+            let start = textButton("开始长截图", symbol: "scroll", action: #selector(startScroll))
+            start.toolTip = "开始长截图（↩ 或 S）"
             mainItems = [
-                textButton("开始长截图", symbol: "scroll", action: #selector(startScroll)),
+                start,
                 iconButton("xmark", "取消（Esc）", #selector(cancel)),
             ]
         case .editor(let showsLongCapture):
@@ -101,7 +103,7 @@ final class Toolbar: NSView {
             mainItems.append(iconButton("arrow.uturn.forward", "重做（⇧⌘Z）", #selector(redo)))
             mainItems.append(SeparatorView())
             if showsLongCapture {
-                mainItems.append(iconButton("scroll", "长截图", #selector(longCapture)))
+                mainItems.append(iconButton("scroll", "长截图（S）", #selector(longCapture)))
                 mainItems.append(SeparatorView())
             }
             mainItems.append(iconButton("xmark", "取消（Esc）", #selector(cancel)))

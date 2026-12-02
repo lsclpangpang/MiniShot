@@ -1858,3 +1858,170 @@ fn double_click_in_locked_phase_completes_cleanly_while_preserving_text_and_coun
         other => panic!("expected Image(Done) on double-click in Locked(None), got {other:?}"),
     }
 }
+
+// ===========================================================================
+// 11. Press 'S' in Overlay to Trigger Long Screenshot
+// ===========================================================================
+
+#[test]
+fn press_s_triggers_scroll_in_selected_and_locked_without_hijacking_other_states() {
+    let text = FallbackTextRasterizer;
+    let m0 = make_monitor(0, RectI::new(100, 50, 800, 600), 2.0, RgbaColor::WHITE);
+    let mut ov = OverlayState::new(OverlayMode::Normal, vec![m0], vec![]);
+
+    // 1. Idle: pressing 's' does nothing.
+    assert!(matches!(
+        ov.key_down(OverlayKey::Char('s'), false, false, &text),
+        OverlayCommand::None
+    ));
+
+    // 2. Creating (mid-drag): pressing 's' does nothing.
+    ov.mouse_down(0, PointF::new(20.0, 20.0), 1, &text);
+    ov.mouse_drag(0, PointF::new(30.0, 40.0), false);
+    assert!(matches!(ov.phase(), OverlayPhase::Creating { .. }));
+    assert!(matches!(
+        ov.key_down(OverlayKey::Char('s'), false, false, &text),
+        OverlayCommand::None
+    ));
+
+    // 3. Selected with tiny rect (< 20x40 DIP): pressing 's' emits Beep.
+    ov.mouse_up(0, PointF::new(30.0, 40.0));
+    assert_eq!(ov.phase(), OverlayPhase::Selected);
+    assert!(matches!(
+        ov.key_down(OverlayKey::Char('s'), false, false, &text),
+        OverlayCommand::Beep
+    ));
+
+    // 4. Create valid selection (25, 30)..(125, 130) -> logical 100x100 -> px (150, 110, 200, 200).
+    ov.right_click(0, PointF::new(25.0, 30.0));
+    ov.mouse_down(0, PointF::new(25.0, 30.0), 1, &text);
+    ov.mouse_drag(0, PointF::new(125.0, 130.0), false);
+    ov.mouse_up(0, PointF::new(125.0, 130.0));
+    assert_eq!(ov.phase(), OverlayPhase::Selected);
+
+    // Toolbar tooltip advertises S shortcut.
+    let long_btn = ov
+        .toolbar_layout()
+        .unwrap()
+        .items
+        .iter()
+        .find(|i| i.kind == ToolbarItemKind::Action(ToolbarAction::LongCapture))
+        .unwrap();
+    assert_eq!(long_btn.tooltip, "长截图 (S)");
+
+    // Moving / Resizing mid-gesture: pressing 's' does nothing.
+    ov.mouse_down(0, PointF::new(75.0, 80.0), 1, &text);
+    assert!(matches!(ov.phase(), OverlayPhase::Moving { .. }));
+    assert!(matches!(
+        ov.key_down(OverlayKey::Char('s'), false, false, &text),
+        OverlayCommand::None
+    ));
+    ov.mouse_up(0, PointF::new(75.0, 80.0));
+
+    let br = SelectionHandle::BottomRight.point(ov.selection().unwrap());
+    ov.mouse_down(0, br, 1, &text);
+    assert!(matches!(ov.phase(), OverlayPhase::Resizing { .. }));
+    assert!(matches!(
+        ov.key_down(OverlayKey::Char('s'), false, false, &text),
+        OverlayCommand::None
+    ));
+    ov.mouse_up(0, br);
+    assert_eq!(ov.phase(), OverlayPhase::Selected);
+
+    // Shift+S and Ctrl+Shift+S do NOT trigger scroll.
+    assert!(matches!(
+        ov.key_down(OverlayKey::Char('s'), false, true, &text),
+        OverlayCommand::None
+    ));
+    assert!(matches!(
+        ov.key_down(OverlayKey::Char('s'), true, true, &text),
+        OverlayCommand::None
+    ));
+
+    // Plain 's' in Selected (Normal mode) triggers Scroll with exact virtual-desktop pixel rect.
+    match ov.key_down(OverlayKey::Char('s'), false, false, &text) {
+        OverlayCommand::Finished(OverlayOutcome::Scroll {
+            monitor_index,
+            selection_local,
+            selection_px,
+        }) => {
+            assert_eq!(monitor_index, 0);
+            assert_eq!(selection_local, RectF::new(25.0, 30.0, 100.0, 100.0));
+            assert_eq!(selection_px, RectI::new(150, 110, 200, 200));
+        }
+        other => panic!("expected Scroll outcome on 's' in Selected, got {other:?}"),
+    }
+
+    // 5. Caps-Lock uppercase 'S' and Ctrl+S (Save) remain distinct in Selected.
+    let m1 = make_monitor(0, RectI::new(0, 0, 500, 400), 1.0, RgbaColor::WHITE);
+    let mut ov_save = OverlayState::new(OverlayMode::Normal, vec![m1], vec![]);
+    ov_save.mouse_down(0, PointF::new(20.0, 20.0), 1, &text);
+    ov_save.mouse_drag(0, PointF::new(220.0, 220.0), false);
+    ov_save.mouse_up(0, PointF::new(220.0, 220.0));
+    match ov_save.key_down(OverlayKey::Char('s'), true, false, &text) {
+        OverlayCommand::Finished(OverlayOutcome::Image {
+            action: ExportAction::Save,
+            ..
+        }) => {}
+        other => panic!("expected Image(Save) on Ctrl+S, got {other:?}"),
+    }
+
+    // 6. Scroll mode: plain 'S' also triggers Scroll and StartScroll tooltip mentions S.
+    let m2 = make_monitor(0, RectI::new(0, 0, 500, 400), 1.0, RgbaColor::WHITE);
+    let mut ov_scroll = OverlayState::new(OverlayMode::Scroll, vec![m2], vec![]);
+    ov_scroll.mouse_down(0, PointF::new(20.0, 20.0), 1, &text);
+    ov_scroll.mouse_drag(0, PointF::new(220.0, 220.0), false);
+    ov_scroll.mouse_up(0, PointF::new(220.0, 220.0));
+    let start_btn = ov_scroll
+        .toolbar_layout()
+        .unwrap()
+        .items
+        .iter()
+        .find(|i| i.kind == ToolbarItemKind::Action(ToolbarAction::StartScroll))
+        .unwrap();
+    assert_eq!(start_btn.tooltip, "开始长截图 (Enter 或 S)");
+    assert!(matches!(
+        ov_scroll.key_down(OverlayKey::Char('S'), false, false, &text),
+        OverlayCommand::Finished(OverlayOutcome::Scroll { .. })
+    ));
+
+    // 7. Locked mode: ignored while editing text, works once text editing finishes.
+    let m3 = make_monitor(0, RectI::new(0, 0, 500, 400), 1.0, RgbaColor::WHITE);
+    let mut ov_locked = OverlayState::new(OverlayMode::Normal, vec![m3], vec![]);
+    ov_locked.mouse_down(0, PointF::new(20.0, 20.0), 1, &text);
+    ov_locked.mouse_drag(0, PointF::new(320.0, 260.0), false);
+    ov_locked.mouse_up(0, PointF::new(320.0, 260.0));
+
+    let tb = ov_locked.toolbar_layout().unwrap().clone();
+    let text_btn = tb
+        .items
+        .iter()
+        .find(|i| i.kind == ToolbarItemKind::Tool(Tool::Text))
+        .unwrap();
+    ov_locked.mouse_down(
+        0,
+        PointF::new(
+            tb.origin.x + text_btn.rect.mid_x(),
+            tb.origin.y + text_btn.rect.mid_y(),
+        ),
+        1,
+        &text,
+    );
+    assert_eq!(ov_locked.phase(), OverlayPhase::Locked);
+
+    // Start text editing -> 's' must NOT trigger scroll.
+    ov_locked.mouse_down(0, PointF::new(100.0, 100.0), 1, &text);
+    assert!(ov_locked.is_editing_text());
+    assert!(matches!(
+        ov_locked.key_down(OverlayKey::Char('s'), false, false, &text),
+        OverlayCommand::None
+    ));
+
+    // Commit text via Esc -> no longer editing -> 's' triggers scroll.
+    ov_locked.key_down(OverlayKey::Escape, false, false, &text);
+    assert!(!ov_locked.is_editing_text());
+    assert!(matches!(
+        ov_locked.key_down(OverlayKey::Char('s'), false, false, &text),
+        OverlayCommand::Finished(OverlayOutcome::Scroll { .. })
+    ));
+}

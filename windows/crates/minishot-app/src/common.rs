@@ -683,6 +683,7 @@ mod tests {
         assert_eq!(vk_to_overlay_key(VK_DELETE_CODE), Some(OverlayKey::Delete));
         assert_eq!(vk_to_overlay_key(VK_LEFT_CODE), Some(OverlayKey::Left));
         assert_eq!(vk_to_overlay_key(0x43), Some(OverlayKey::Char('c')));
+        assert_eq!(vk_to_overlay_key(0x53), Some(OverlayKey::Char('s')));
         assert_eq!(vk_to_overlay_key(0x5A), Some(OverlayKey::Char('z')));
         assert_eq!(vk_to_overlay_key(VK_SHIFT_CODE), None);
         assert!(is_modifier_vk(VK_LCONTROL_CODE));

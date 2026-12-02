@@ -366,6 +366,13 @@ final class OverlaySession: ToolbarDelegate {
             NSPasteboard.general.setString(hex, forType: .string)
             return true
         }
+        if flags.isEmpty, chars == "s", !isEditingText {
+            switch phase {
+            case .selected, .locked: startScroll()
+            default: break
+            }
+            return true
+        }
         return false
     }
 
